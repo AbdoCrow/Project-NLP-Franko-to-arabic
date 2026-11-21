@@ -36,3 +36,9 @@ def build_vocab(text, tokenizer):
             if token not in vocab:
                 vocab[token] = len(vocab)
     return vocab
+
+
+# Compare character-level and word-level tokenization with features.py.
+# Build separate Franco/Egyptian vocabularies from training data only.
+# Add padding, unknown, start, and end tokens; encode/decode token IDs.
+# Handle sequence lengths and padding; save vocabularies with the model.

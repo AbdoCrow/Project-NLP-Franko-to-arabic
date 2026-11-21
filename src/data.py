@@ -1,7 +1,281 @@
-"""Load the supplied course data and create one shared train/development split."""
+import argparse
+import csv
+import hashlib
+import json
+import random
+import re
+import string
+from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-# TODO: Read root dataset.csv as UTF-8; check ID, Franco, Egyptian and unique IDs.
-# TODO: Create a 90/10 split once with seed 42 and disjoint IDs.
-# TODO: Save data/train.csv and data/dev.csv with the original column names.
-# TODO: Reuse the saved split for both models and every feature experiment.
-# Use only the supplied dataset and leave its original file unchanged.
+from src.examples import example_writer, write_record_examples
+from src.preprocessing import normalize_text
+
+ROOT = Path(__file__).resolve().parents[1]
+DATASET = ROOT / "dataset.csv"
+DATA_DIR = ROOT / "data"
+SPLIT = DATA_DIR / "split.json"
+COLUMNS = ("ID", "Franco", "Egyptian")
+NORMALIZATION = "NFC, literal newline escapes, whitespace"
+SEED = 42
+DEV_RATIO = 0.1
+PUNCTUATION = re.compile("[" + re.escape(string.punctuation + "،؛؟«»…") + "]")
+UPPERCASE = re.compile(r"[A-Z]")
+ARABIZI_DIGITS = re.compile(r"[2357]")
+
+
+def file_hash(path=DATASET):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def iter_pairs(path=DATASET):
+    """Yield unmodified fields; csv handles commas and quoted line breaks."""
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream, strict=True)
+        if reader.fieldnames != list(COLUMNS):
+            raise ValueError("Expected columns: ID, Franco, Egyptian")
+        for row in reader:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError(f"Invalid CSV record near line {reader.line_num}")
+            yield row
+
+
+def get_pairs(ids, path=DATASET):
+    """Look up complete records for inspection without shortened table displays."""
+    ids = [str(value) for value in ids]
+    if not ids:
+        return []
+    wanted = set(ids)
+    found = {}
+    for row in iter_pairs(path):
+        if row["ID"] in wanted:
+            found[row["ID"]] = row
+            if len(found) == len(wanted):
+                break
+    if wanted - found.keys():
+        raise ValueError(f"IDs not found: {sorted(wanted - found.keys())}")
+    return [found[value] for value in ids]
+
+
+def _source_hash(source, seed):
+    return hashlib.sha256(f"{seed}\0{source}".encode("utf-8")).digest()
+
+
+def _fold(source_hash, dev_ratio):
+    fraction = int.from_bytes(source_hash[:8], "big") / 2**64
+    return "dev" if fraction < dev_ratio else "train"
+
+
+def load_split(path=DATASET, split_path=SPLIT, seed=SEED, dev_ratio=DEV_RATIO):
+    """Create once, then reuse. Duplicate normalized inputs stay together."""
+    path, split_path = Path(path), Path(split_path)
+    if not 0 < dev_ratio < 1:
+        raise ValueError("dev_ratio must be between zero and one")
+    fingerprint = file_hash(path)
+    if split_path.exists():
+        saved = json.loads(split_path.read_text(encoding="utf-8"))
+        settings = (saved["dataset_sha256"], saved["seed"], saved["dev_ratio"], saved["normalization"])
+        if settings != (fingerprint, seed, dev_ratio, NORMALIZATION):
+            raise ValueError("Saved split does not match this dataset/settings")
+        return saved
+
+    assignments, empty_ids, seen = {}, [], set()
+    for row in iter_pairs(path):
+        example_id = row["ID"]
+        if not example_id.isascii() or not example_id.isdecimal():
+            raise ValueError(f"Expected a numeric ID, got {example_id!r}")
+        numeric_id = example_id.lstrip("0") or "0"
+        if numeric_id in seen:
+            raise ValueError(f"Repeated numeric ID: {example_id!r}")
+        seen.add(numeric_id)
+        source = normalize_text(row["Franco"])
+        if not source or not normalize_text(row["Egyptian"]):
+            empty_ids.append(example_id)
+            continue
+        assignments[example_id] = _fold(_source_hash(source, seed), dev_ratio)
+    saved = {
+        "dataset_sha256": fingerprint, "seed": seed, "dev_ratio": dev_ratio,
+        "normalization": NORMALIZATION,
+        "empty_ids": empty_ids, "assignments": assignments,
+    }
+    split_path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=split_path.parent) as staging:
+        temporary = Path(staging) / split_path.name
+        temporary.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+        temporary.replace(split_path)
+    return saved
+
+
+def sample_experiment(train_size=2000, dev_size=200, tokenizer_size=10000,
+                      path=DATASET, split_path=SPLIT, seed=SEED):
+    """Sample whole pairs across the file; apply no length/alignment filters."""
+    if min(train_size, dev_size, tokenizer_size) < 1:
+        raise ValueError("Sample sizes must be positive")
+    split = load_split(path, split_path, seed)
+    capacities = {"train": train_size, "dev": dev_size, "tokenizer": tokenizer_size}
+    pools = {name: [] for name in capacities}
+    counts = {name: 0 for name in capacities}
+    generators = {name: random.Random(seed + i) for i, name in enumerate(capacities)}
+    for row in iter_pairs(path):
+        fold = split["assignments"].get(row["ID"])
+        if fold is None:  # Only the recorded empty pairs are excluded.
+            continue
+        for name in (["train", "tokenizer"] if fold == "train" else ["dev"]):
+            counts[name] += 1
+            pool = pools[name]
+            if len(pool) < capacities[name]:
+                pool.append(row)
+            else:
+                index = generators[name].randrange(counts[name])
+                if index < capacities[name]:
+                    pool[index] = row
+    for fold in pools:
+        generators[fold].shuffle(pools[fold])
+        if len(pools[fold]) < capacities[fold]:
+            raise ValueError(f"Not enough {fold} examples for the requested sample")
+    metadata = {key: value for key, value in split.items() if key != "assignments"}
+    metadata["split_counts"] = {name: counts[name] for name in ("train", "dev")}
+    return pools["train"], pools["dev"], pools["tokenizer"], metadata
+
+
+def _audit_text(stats, raw, cleaned):
+    stats["blank_after_cleaning"] += not cleaned
+    stats["changed_by_cleaning"] += raw != cleaned
+    stats["with_line_breaks"] += "\n" in raw or "\r" in raw
+    stats["with_literal_backslash_n"] += r"\n" in raw
+    stats["with_common_punctuation"] += bool(PUNCTUATION.search(cleaned))
+    stats["max_cleaned_characters"] = max(stats["max_cleaned_characters"], len(cleaned))
+
+
+def _export_split(path, split, staging, example_unit):
+    assignments = split["assignments"]
+    counts = Counter(train=0, dev=0)
+    example_counts = Counter(train=0, dev=0)
+    dev_sources = set()
+    overlapping_train_examples = 0
+    cleaned_stats = {column: Counter() for column in COLUMNS[1:]}
+    source_stats = Counter(with_uppercase_latin=0, with_arabizi_2357=0)
+    first_targets, alternate_targets = {}, set()
+    repeated_sources, duplicate_pairs = 0, 0
+    empty_ids = []
+
+    with (
+        (staging / "train.csv").open("w", encoding="utf-8", newline="") as train,
+        (staging / "dev.csv").open("w", encoding="utf-8", newline="") as dev,
+        example_writer(staging / "dev.examples.jsonl.gz") as dev_examples,
+    ):
+        writers = {
+            fold: csv.writer(stream, lineterminator="\n")
+            for fold, stream in (("train", train), ("dev", dev))
+        }
+        for writer in writers.values():
+            writer.writerow(COLUMNS)
+        for row in iter_pairs(path):
+            example_id = row["ID"]
+            source = normalize_text(row["Franco"])
+            target = normalize_text(row["Egyptian"])
+            _audit_text(cleaned_stats["Franco"], row["Franco"], source)
+            _audit_text(cleaned_stats["Egyptian"], row["Egyptian"], target)
+            source_stats["with_uppercase_latin"] += bool(UPPERCASE.search(source))
+            source_stats["with_arabizi_2357"] += bool(ARABIZI_DIGITS.search(source))
+            if not source or not target:
+                empty_ids.append(example_id)
+                continue
+
+            source_hash = _source_hash(source, split["seed"])
+            fold = _fold(source_hash, split["dev_ratio"])
+            if assignments.get(example_id) != fold:
+                raise ValueError(f"Saved split has an unexpected assignment for ID {example_id}")
+            writers[fold].writerow((example_id, source, target))
+            counts[fold] += 1
+            if fold == "dev":
+                written, _ = write_record_examples(dev_examples, row, example_unit, dev_sources, fold)
+                example_counts[fold] += written
+
+            target_hash = hashlib.sha256(target.encode("utf-8")).digest()
+            first_target = first_targets.get(source_hash)
+            if first_target is None:
+                first_targets[source_hash] = target_hash
+            else:
+                repeated_sources += 1
+                pair = (source_hash, target_hash)
+                if target_hash == first_target or pair in alternate_targets:
+                    duplicate_pairs += 1
+                else:
+                    alternate_targets.add(pair)
+
+    retained = sum(counts.values())
+    if empty_ids != split["empty_ids"] or retained != len(assignments):
+        raise ValueError("Saved split does not account for all course records")
+    if not counts["train"] or not counts["dev"]:
+        raise ValueError("The dataset must produce non-empty training and development sets")
+
+    # Distinct documents can share a line. Finish indexing all dev lines before exporting train.
+    with example_writer(staging / "train.examples.jsonl.gz") as train_examples:
+        for row in iter_pairs(path):
+            if assignments.get(row["ID"]) == "train":
+                written, skipped = write_record_examples(train_examples, row, example_unit, dev_sources, "train")
+                example_counts["train"] += written
+                overlapping_train_examples += skipped
+    if not example_counts["train"]:
+        raise ValueError("No training examples remain after excluding development-source overlaps")
+    return {
+        "dataset_sha256": split["dataset_sha256"],
+        "seed": split["seed"],
+        "target_dev_ratio": split["dev_ratio"],
+        "actual_dev_ratio": counts["dev"] / retained,
+        "normalization": split["normalization"],
+        "raw_rows": retained + len(empty_ids),
+        "excluded_blank_pairs": len(empty_ids),
+        "split_counts": dict(counts),
+        "example_unit": example_unit,
+        "example_counts": dict(example_counts),
+        "train_examples_excluded_for_dev_source_overlap": overlapping_train_examples,
+        "repeated_normalized_source_rows": repeated_sources,
+        "duplicate_normalized_pair_rows": duplicate_pairs,
+        "normalized_sources_with_multiple_targets": len({key for key, _ in alternate_targets}),
+        "text_audit": {
+            "Franco": dict(cleaned_stats["Franco"], **source_stats),
+            "Egyptian": dict(cleaned_stats["Egyptian"]),
+        },
+    }
+
+
+def prepare_data(path=DATASET, output_dir=DATA_DIR, *, example_unit="line"):
+    """Write the whole-row splits, bounded training examples, and dataset audit."""
+    if example_unit not in ("line", "row"):
+        raise ValueError("example unit must be 'line' or 'row'")
+    path, output_dir = Path(path), Path(output_dir)
+    split_path = output_dir / "split.json"
+    outputs = ("train.csv", "dev.csv", "train.examples.jsonl.gz", "dev.examples.jsonl.gz",
+               "preprocessing_report.json")
+    if path.resolve() in {(output_dir / name).resolve() for name in (*outputs, split_path.name)}:
+        raise ValueError("The source dataset must be separate from generated files")
+    split = load_split(path, split_path)
+    with TemporaryDirectory(dir=output_dir) as temp_dir:
+        staging = Path(temp_dir)
+        report = _export_split(path, split, staging, example_unit)
+        (staging / outputs[-1]).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        for name in outputs:
+            (staging / name).replace(output_dir / name)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Prepare the shared split and Franco/Arabic training examples.")
+    parser.add_argument("--dataset", type=Path, default=DATASET)
+    parser.add_argument("--output-dir", type=Path, default=DATA_DIR)
+    parser.add_argument("--example-unit", choices=("line", "row"), default="line",
+                        help="aligned lines with whole-row fallback (default), or whole CSV rows")
+    args = parser.parse_args()
+    try:
+        report = prepare_data(args.dataset, args.output_dir, example_unit=args.example_unit)
+    except (OSError, ValueError, csv.Error) as error:
+        parser.exit(1, f"Data preparation failed: {error}\n")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

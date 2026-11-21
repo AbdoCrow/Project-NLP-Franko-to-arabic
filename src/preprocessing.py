@@ -1,6 +1,9 @@
-"""Clean Franco and Egyptian text while preserving dialect and meaning."""
+"""Minimal normalization of in-memory strings; never edit the source CSV."""
 
-# TODO: Agree on whitespace, punctuation, and capitalization rules.
-# TODO: Preserve meaningful Arabizi numerals, including 2, 3, 5, and 7.
-# TODO: Apply the same input cleaning during training and prediction.
-# Fit any learned preprocessing on training data only.
+import unicodedata
+
+
+def normalize_text(text):
+    """Keep spelling, case, punctuation, and numerals; normalize whitespace."""
+    text = unicodedata.normalize("NFC", text)
+    return " ".join(text.replace("\\n", "\n").split())

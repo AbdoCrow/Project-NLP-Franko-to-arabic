@@ -10,7 +10,8 @@ data/
     train.examples.jsonl.gz              # Team line-aligned training segments
     dev.examples.jsonl.gz                # Team line-aligned held-out segments
     preprocessing_report.json            # Corpus & cleaning statistics
-    splits/                              # Disjoint train.jsonl, val.jsonl, test.jsonl + split_report.json
+    splits/                              # Disjoint 100K/2K/2K splits + split_report.json
+    splits_full/                         # Full-dataset disjoint splits (~1.95M/220K/246K)
 src/
     data.py                              # Load dataset and export shared splits/examples
     examples.py                          # Line-aligned pair extraction & JSONL streaming
@@ -20,7 +21,7 @@ src/
     models/
         rnn.py                           # Bi-RNN/GRU/LSTM encoder + Luong input-feeding attention decoder
         transformer.py                   # Transformer encoder-decoder (TODO)
-    train.py                             # Shared 3-way split builder, batching, training & evaluation (RNN & Transformer)
+    train.py                             # Shared split builders (100K & full), streaming & batch training
     evaluate.py                          # CER, WER, exact-match accuracy, length-bucket breakdown
     predict.py                           # Sentence/chunked transliteration & interactive/CSV CLI
 demo.py                                  # Interactive demo wrapper (TODO)
@@ -45,15 +46,26 @@ python -m venv --system-site-packages .venv
 .\.venv\Scripts\python.exe -m src.data
 ```
 
-2. **Materialize shared disjoint `train.jsonl` / `val.jsonl` / `test.jsonl` files** under `data/splits/` (used identically by RNN, GRU, LSTM, and Transformer models for fair comparison):
+2. **Materialize shared disjoint `train.jsonl` / `val.jsonl` / `test.jsonl` files** (100% deterministic for RNN, GRU, LSTM, and Transformer):
 
 ```powershell
+# Fast 100K / 2K / 2K splits under data/splits/:
 .\.venv\Scripts\python.exe -m src.train --prepare-splits
+
+# Full-dataset splits (~1.95M / 220K / 246K) under data/splits_full/:
+.\.venv\Scripts\python.exe -m src.train --prepare-full-splits
 ```
 
 3. **Run the experiments** in `.venv` (Jupyter or `nbclient`):
    - `experiments/rnn_models_comparison.ipynb` — compares Vanilla RNN, GRU, and LSTM (`saved_models/rnn_char.pt`, `gru_char.pt`, `lstm_char.pt`).
    - `experiments/feature_representations.ipynb` — compares Character One-Hot, Character Embeddings, Word Embeddings, and Character+Word Hybrid (`saved_models/gru_*.pt`).
+   - Full streaming Char+Word Hybrid BiGRU training (resumable across interruptions):
+
+```powershell
+.\.venv\Scripts\python.exe -u -m src.train --train-full-gru --epochs 3 --log-file data/splits_full/gru_full_train.log
+# Resume if interrupted:
+.\.venv\Scripts\python.exe -u -m src.train --train-full-gru --epochs 3 --resume --log-file data/splits_full/gru_full_train.log
+```
 
 ## Try a Trained Model
 

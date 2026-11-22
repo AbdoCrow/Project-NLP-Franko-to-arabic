@@ -22,14 +22,16 @@ def evaluate_predictions(predictions, references):
     }
 
 
-def evaluate_by_length(records, length_key=None):
+def evaluate_by_length(records, length_key=None, buckets=None):
     """Group by a chosen token length, or by max(source, reference) by default."""
+    if buckets is None:
+        buckets = [(0, 60), (60, 120), (120, 250), (250, float("inf"))]
     results = {}
-    for low, high in [(0, 512), (512, 1024), (1024, 2048), (2048, float("inf"))]:
+    for low, high in buckets:
         group = [row for row in records if low < (
             row[length_key] if length_key else max(row["source_tokens"], row["target_tokens"])) <= high]
         if group:
-            label = f"{low + 1}-{int(high)}" if high != float("inf") else ">2048"
+            label = f"{low + 1}-{int(high)}" if high != float("inf") else f">{low}"
             results[label] = evaluate_predictions([row["prediction"] for row in group],
                                                    [row["Egyptian"] for row in group])
     return results

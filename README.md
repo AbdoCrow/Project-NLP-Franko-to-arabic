@@ -1,53 +1,73 @@
-# Egyptian FRANKO to Egyptian Arabic
+# Egyptian Franco-to-Arabic Transliteration
 
-Our course project converts Egyptian Franco text into Egyptian Arabic script. RNN, LSTM, and GRU encoder-decoders are implemented; the Transformer and demo are still TODOs.
+Course project converting Egyptian Arabizi (Franco-Arabic) text into Egyptian Arabic script without external datasets or pretrained models.
 
 ```text
-dataset.csv              # Course data: ID, Franco, Egyptian (provided separately)
-data/                    # Shared split, tokenizer, token cache, and local run logs
+dataset.csv                              # Course data: ID, Franco, Egyptian (provided separately)
+data/
+    split.json                           # Deterministic 90/10 parent-row split
+    train.csv, dev.csv                   # Normalized full-row splits
+    train.examples.jsonl.gz              # Team line-aligned training segments
+    dev.examples.jsonl.gz                # Team line-aligned held-out segments
+    preprocessing_report.json            # Corpus & cleaning statistics
+    splits/                              # Disjoint train.jsonl, val.jsonl, test.jsonl + split_report.json
 src/
-    data.py              # Load data and create the shared split
-    preprocessing.py     # Clean paired text
-    tokenization.py      # Vocabulary, encoding, and decoding
-    features.py          # Feature representations to compare
+    data.py                              # Load dataset and export shared splits/examples
+    examples.py                          # Line-aligned pair extraction & JSONL streaming
+    preprocessing.py                     # Minimal NFC + whitespace normalization (preserves numerals/case)
+    tokenization.py                      # Char, word, n-gram tokenizers, vocab builder, encode/decode
+    features.py                          # Integer encoding, one-hot vectors, n-gram features
     models/
-        rnn.py           # RNN, LSTM, or GRU encoder-decoder with attention
-        transformer.py   # Transformer encoder-decoder
-    train.py             # Shared recurrent-model training
-    full_data.py         # Disk-backed complete pairs for the full corpus
-    train_full_lstm.py   # Resumable full-data LSTM training
-    evaluate.py          # CER, WER, and exact-match accuracy
-    predict.py           # Sentence and batch prediction
-demo.py                  # Simple sentence-in, sentence-out demo
-experiments/             # Separate model notebooks, 10K runs, and full-data LSTM
-saved_models/            # Weights and matching vocabularies/settings
+        rnn.py                           # Bi-RNN/GRU/LSTM encoder + Luong input-feeding attention decoder
+        transformer.py                   # Transformer encoder-decoder (TODO)
+    train.py                             # Shared 3-way split builder, batching, training & evaluation (RNN & Transformer)
+    evaluate.py                          # CER, WER, exact-match accuracy, length-bucket breakdown
+    predict.py                           # Sentence/chunked transliteration & interactive/CSV CLI
+demo.py                                  # Interactive demo wrapper (TODO)
+experiments/
+    rnn_models_comparison.ipynb          # Vanilla RNN vs. GRU vs. LSTM (char-level)
+    feature_representations.ipynb        # Char one-hot vs. char emb vs. word emb vs. char+word hybrid
+saved_models/                            # Trained checkpoints (.pt) with vocabularies & model config
 ```
 
-Start from the project folder:
+## Setup
 
 ```powershell
 python -m venv --system-site-packages .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Select `.venv` as the notebook Python environment. It can reuse scientific packages already installed on your machine; CUDA-enabled PyTorch is installed locally in `.venv`. The code also runs on CPU.
+## Pipeline Commands
 
-Use `experiments/preprocessing/data_and_tokenization.ipynb` for optional local analysis. Preprocessing/tokenization experiments live together in that ignored folder. The tracked RNN and LSTM notebooks also prepare/reuse the shared split and tokenizer themselves. Output folders are created when needed.
-
-The original `rnn.ipynb` and `lstm.ipynb` preserve the three-epoch 2,000-pair baselines. The `rnn_10k.ipynb`, `lstm_10k.ipynb`, and `gru_10k.ipynb` runs use 10,000 training pairs, including the original 2,000, with the exact same 200 development IDs, seed 42, saved approximately 90/10 split, and shared 8K BPE tokenizer fitted on training data only. The analysis notebook records the reported repetition/input-conditioning problems and preflight checks. Long pairs are kept whole, with compact token arrays and batches grouped by length. Only empty pairs are excluded. No external datasets or pretrained models/tokenizers are used.
-
-`dataset.csv` is opened read-only. Quoted multiline records are read with Python's CSV parser. The analysis notebook can print complete records by ID. In-memory normalization uses NFC and collapses whitespace while preserving spelling, punctuation, case, and Arabizi numerals. Notebook scores use those normalized references; `evaluate_predictions` itself scores the exact strings supplied. Report CER, WER, exact-match accuracy, decoding-limit hits, EOS rate, and prediction lengths together. Sample scores are not full-development-set results.
-
-The selected checkpoint in `saved_models/` includes weights, tokenizer, settings, and sampled IDs. Notebook cells explain each step and show predictions, error rates by length, training speed, and peak GPU memory. The shared code is kept in `src/`; the other project areas are left for the team.
-
-`experiments/lstm_full.ipynb` explains the 100-epoch CUDA run: all 488,594 training pairs, with 54,341 development pairs held out. It starts from the selected 10K LSTM weights with a new Adam optimizer and reuses the same training-only tokenizer. Complete token sequences are cached on disk to save RAM. Each epoch checks the same 200 development examples; after training, the checkpoint with the lowest monitoring CER is evaluated on the entire development set. These are development scores, not test-set results. No early stopping is applied.
-
-Start once from the project folder, or add `--resume` after an interruption:
+1. **Prepare team splits and line-aligned examples** (reads `dataset.csv`):
 
 ```powershell
-.\.venv\Scripts\python.exe -u -m src.train_full_lstm --epochs 100
-# Resume the saved run, including its optimizer and position within the epoch:
-.\.venv\Scripts\python.exe -u -m src.train_full_lstm --epochs 100 --resume
+.\.venv\Scripts\python.exe -m src.data
 ```
 
-`saved_models/lstm_full/latest.pt` saves progress every 500 batches; `best.pt` is selected by the 200-example monitoring CER. The current background run writes `data/lstm_full/training.log`, `status.json`, and `history.json`. To stop safely after the current batch, create `data/lstm_full/STOP`; `--resume` removes that flag. Keep the computer awake and plugged in for this multi-day run. The cache, logs, and checkpoints are already ignored by Git.
+2. **Materialize shared disjoint `train.jsonl` / `val.jsonl` / `test.jsonl` files** under `data/splits/` (used identically by RNN, GRU, LSTM, and Transformer models for fair comparison):
+
+```powershell
+.\.venv\Scripts\python.exe -m src.train --prepare-splits
+```
+
+3. **Run the experiments** in `.venv` (Jupyter or `nbclient`):
+   - `experiments/rnn_models_comparison.ipynb` — compares Vanilla RNN, GRU, and LSTM (`saved_models/rnn_char.pt`, `gru_char.pt`, `lstm_char.pt`).
+   - `experiments/feature_representations.ipynb` — compares Character One-Hot, Character Embeddings, Word Embeddings, and Character+Word Hybrid (`saved_models/gru_*.pt`).
+
+## Try a Trained Model
+
+Set UTF-8 output encoding first in PowerShell so Arabic script renders cleanly:
+
+```powershell
+$env:PYTHONIOENCODING = "utf-8"
+
+# 1. Interactive prompt (type Franco sentences; type 'quit' to exit)
+.\.venv\Scripts\python.exe -m src.predict --checkpoint saved_models/gru_char.pt
+
+# 2. Single sentence
+.\.venv\Scripts\python.exe -m src.predict --checkpoint saved_models/gru_char.pt --text "ana 3ayza aroo7 el gam3a"
+
+# 3. CSV file (computes CER/WER if an 'Egyptian' reference column is present)
+.\.venv\Scripts\python.exe -m src.predict --checkpoint saved_models/gru_char.pt --csv test4.csv
+```

@@ -1,0 +1,104 @@
+Franco:
+- shoof kman
+HTML::Rainbow - 7ot alwan fe HTML beta3'k
+elwathika de btshrh alesdar 0.06 mn HTML::Rainbow, elly etnasr fe 2009-10-04.
+est5dem HTML::Rainbow 'rainbow'; etba3 rainbow('hello, world')
+HTML::Rainbow hat5od salsala nass 3ady (aw masfofa salsalat) w tzed 3leha 3alamat
+<font> (aw
+<span> lw 3ayez tb2a ta2leedy), w tenteg nass byt7arak byn alalwan elmokhtlfa mn 3'er ma yw2af.
+shdat al'ahmar w al'akhdar w al'azra2 btetba3 fترات jebya awlya mtabadala.
+da mfeed lw 3andak rghba ml7a enk te2ol en Perl lgha msmma 3shan tf7'6 mlafat nassya 3shwaya, w test5'r m3lomat mn elmlfat de, w ttb3 tqareer bnyan 3la almlomat de. Kman heya lgha kwysa llmham al'edarya fe alnetham. allgha de msmma 3shan tkon 3amlya (sahla alest5dam, fa3ala, kamla) msh 3shan tkon gamela (sghayara, aneka, baseta).
+ksb al'as7ab, w ta'ther al'3ada2, 3la law7et ale3lanat HTML almfdla 3ndak.
+by3mel kawn jded mn nw3 HTML::Rainbow. momken temr bmajmo3a mn almo3amlat 3la shkl mfte7/8a2a 3shan t7'tem fe tfa9el alkawn da.
+mas7a alalwan fe HTML bt7tad 3'er 3'er 3'er tlaty mn almkwnat al'ahmar w al'akhdar w al'azra2. kl mkon mkn y5tlf mn 0 ela 255. lw kl almkwnat kanet 0, hynteg aswad, w lw klha kanet 255, hynteg abyad. m3amlat alda5la
+new()btsm7lk t7'tem fe sf almkwnat, sw2 kl mkon 3la 7da w klhm m3 b3d.
+kl 8aema mkn t7tad 3la shkl ra2m mn 0 ela 255, aw 3la shkl nseb m2wya (zy
+50%). alnseb almwya bt7tad le 2qrab ra2m 5'6y, w al8aym ally bara almada bt7tad le 2qrab 7d.
+by7'd al8ema aldnya lkl almkwnat altlatha. mslan', 8aema 0 (sfr) mkn tn7t abyad. da mkn ynteg nass ghyr mr2y lw lon alkhafya kan abyad brdo. 3shan kda, mkn t7tag tst5'lem 8aema byn 20 w40 lw da kan howa al7al.
+by7'd al8ema al8swa lkl almkwnat altlatha. lw 766t'ha 3la
+100%aw 255, mkn tn7t aswad. t7'zer mshabeh b5soos lon khafya aswad byntbe2 hna.
+- min_red, min_green, min_blue
+by7'd al8ema aldnya llmkon al'alwny alm7adad.
+- max_red, max_green, max_blue
+by7'd al8ema al8swa llmkon al'alwny alm7adad.
+- red, green, blue
+by7'd 8aema almkon al'alwny alm7adad le 8aema thabta. mslan', alda3wa altalya ll8aema new()...
+my $r = HTML::Rainbow->new( red => 0, green => 0, min_blue => 10, max_blue => 240, );
+... htn7t mowled alwan byt7arak byn drgat mkhtlfa mn al'azra2.
+by7'd alfrat almt7a llakhtyar mnha. fe kl 2ema wkl 2a5r llmoga aljebya ally btetba3 kl mkon 'alwny, bytm akhtyar 6ol frt gdyd 3shwa2an. da 3shan ntkd en tsel alalwan mabytkrrsh bsr3a kbyra. al'3dad al'awlya mnasba jda llmwdo3 da, w 8aema alfrt lzm tkon 3la al'a2al 10 (3'shra) aw aktar 3shan t7sl 3la a7sn alnta'6. al9'aema al'ftredya btst5'lem 9'aema frat mn 17 ela 79. alnsoos altwela jda htstfed mn frat '6wla. almo3'3l da bykon mrj3 lmasfofa.
+my $r = HTML::Rainbow->new( min => 0, max => '80%', period_list => [qw[ 19 37 53 71 89 107 131 151 173 193 ]], );
+est5'lem 3'ad HTML
+<span>bdl 3'ad
+<font>3shan t7ad al'alwan. alnta'6a btst5'lem 6 7'6or zeda lkl 7'6or m3'lem.
+almo3'3l al'akthr t7dyden howa ally byksb. lw l2yna m3'3lat
+red_min, almo3'3l
+redhow howa ally byksb. lw l2yna mo3'3l
+min, almo3'3l
+by7'6 kol almo3'3lat ally bt3'dy 3leha le 3'alamat al'alwan, w yrga3 salsala nassya wa7da feha alnass al'alwny.
+etba3 $r->rainbow( 'somewhere over the rainbow, bluebirds fly' );
+mkn ttegeb est5'dam mte6r was6 3'er 3'er tsel 6ryqt
+rainbowmn 6ryqt
+etba3 HTML::Rainbow->new( max => 127, min => 0, period_list => [qw[ 11 29 47 71 97 113 149 173 ]], )->rainbow( $text );
+mkwnat al'alwan al'ahmar w al'akhdar w al'azra2 alfrdya btetba3 mwat jebya btnt6'ha alw7da de.
+lw 3ayez t3'dl 3la saf7a HTML mawjoda, hte7tag 3la al'ar7'l tfk'ha 3shan tst5'r alnass mnha. almglad
+egby7'twy b3'6 alamthal ally bt7'ter 2zay mkn t3'ml kda.
+almthal altaly bynteg saf7a HTML 9'al7a.
+est5'lem strict; est5'lem warnings; est5'lem CGI ':standard'; est5'lem HTML::Rainbow; etba3 header(), start_html(), HTML::Rainbow->new->rainbow('hello, world'), end_html();
+mn fdlk blgh 3n kl al'5'6a 3la http://rt.cpan.org/NoAuth/Bugs.html?Dist=HTML-Rainbow|rt.cpan.org
+tkd enk bt5tm alnat'6 mn al'amryn dol:
+perl -MHTML::Rainbow -le 'print $HTML::Rainbow::VERSION' perl -V
+alw7da de m5sasa l'7'6r, wa7ed kant bst5'lem m3ah fe '2yam alweb al'awla. l2yto fe yom bykteb HTML b3na'6a fe m7'6r nass w byra'6 alnta'6
+
+Egyptian:
+- شوف كمان
+HTML::Rainbow - حط ألوان في HTML بتاعك
+الوثيقة دي بتشرح الإصدار 0.06 من HTML::Rainbow، اللي اتنشر في 2009-10-04.
+استخدم HTML::Rainbow 'rainbow'؛ اطبع rainbow('hello, world')
+HTML::Rainbow هتاخد سلسلة نص عادي (أو مصفوفة سلاسل) وتضيف عليها علامات
+<font> (أو
+<span> لو عايز تبقى تقليدي)، وتنتج نص بيتحرك بين الألوان المختلفة من غير ما يوقف.
+شدة الأحمر والأخضر والأزرق بتتبع فترات جيبية أولية متبادلة.
+ده مفيد لو عندك رغبة ملحة إنك تقول إن Perl لغة مصممة عشان تفحص ملفات نصية عشوائية، وتستخرج معلومات من الملفات دي، وتطبع تقارير بناءً على المعلومات دي. كمان هي لغة كويسة للمهام الإدارية في النظام. اللغة دي مصممة عشان تكون عملية (سهلة الاستخدام، فعالة، كاملة) مش عشان تكون جميلة (صغيرة، أنيقة، بسيطة).
+كسب الأصدقاء، وتأثير الأعداء، على لوحة الإعلانات HTML المفضلة عندك.
+بيعمل كائن جديد من نوع HTML::Rainbow. ممكن تمرر مجموعة من المعاملات على شكل مفتاح/قيمة عشان تتحكم في تفاصيل سلوك الكائن.
+مساحة الألوان في HTML بتتحدد عن طريق ثلاثي من المكونات الأحمر والأخضر والأزرق. كل مكون ممكن يختلف من 0 إلى 255. لو كل المكونات كانت 0، هينتج أسود، ولو كلها كانت 255، هينتج أبيض. معاملات الدالة
+new()بتسمحلك تتحكم في سلوك المكونات، سواء كل مكون على حدة أو كلهم مع بعض.
+كل قيمة ممكن تتحدد على شكل رقم من 0 إلى 255، أو على شكل نسبة مئوية (زي
+50%). النسب المئوية بتتقرب لأقرب رقم صحيح، والقيم اللي خارج المدى بتتقص لأقرب حد.
+بيحدد القيمة الدنيا لكل المكونات التلاتة. مثلاً، قيمة 0 (صفر) ممكن تنتج أبيض. ده ممكن ينتج نص غير مرئي لو لون الخلفية كان أبيض برضو. عشان كده، ممكن تحتاج تستخدم قيمة بين 20 و40 لو ده كان هو الحال.
+بيحدد القيمة القصوى لكل المكونات التلاتة. لو حطيتها على
+100%أو 255، ممكن تنتج أسود. تحذير مشابه بخصوص لون خلفية أسود بينطبق هنا.
+- min_red, min_green, min_blue
+بيحدد القيمة الدنيا للمكون اللوني المحدد.
+- max_red, max_green, max_blue
+بيحدد القيمة القصوى للمكون اللوني المحدد.
+- red, green, blue
+بيحدد قيمة المكون اللوني المحدد لقيمة ثابتة. مثلاً، الدعوة التالية للدالة new()...
+my $r = HTML::Rainbow->new( red => 0, green => 0, min_blue => 10, max_blue => 240, );
+... هتنتج مولد ألوان بيتحرك بين درجات مختلفة من الأزرق.
+بيحدد الفترات المتاحة للاختيار منها. في كل قمة وكل قاع للموجة الجيبية اللي بتتبع كل مكون لوني، بيتم اختيار طول فترة جديد عشوائياً. ده عشان نتأكد إن تسلسل الألوان مابيتكررش بسرعة كبيرة. الأعداد الأولية مناسبة جداً للموضوع ده، وقيمة الفترة لازم تكون على الأقل 10 (عشرة) أو أكتر عشان تحصل على أفضل النتائج. القائمة الافتراضية بتستخدم قائمة فترات من 17 إلى 79. النصوص الطويلة جداً هتستفيد من فترات أطول. المعامل ده بيكون مرجع لمصفوفة.
+my $r = HTML::Rainbow->new( min => 0, max => '80%', period_list => [qw[ 19 37 53 71 89 107 131 151 173 193 ]], );
+استخدم عنصر HTML
+<span>بدل عنصر
+<font>عشان تحدد اللون. النتيجة بتستخدم 6 حروف زيادة لكل حرف معلم.
+المعامل الأكثر تحديداً هو اللي بيكسب. لو لقينا مثلاً معاملين
+red_min، المعامل
+redهو اللي بيكسب. لو لقينا معامل
+min، المعامل
+بيحول كل المعاملات اللي بتتعدى عليه لعلامات ألوان، ويرجع سلسلة نصية واحدة فيها النص المعلم.
+اطبع $r->rainbow( 'somewhere over the rainbow, bluebirds fly' );
+ممكن تتجنب استخدام متغير وسيط عن طريق تسلسل طريقة
+rainbowمن طريقة
+اطبع HTML::Rainbow->new( max => 127, min => 0, period_list => [qw[ 11 29 47 71 97 113 149 173 ]], )->rainbow( $text );
+مكونات الألوان الأحمر والأخضر والأزرق الفردية بتتبع موجات جيبية بتنتجها الوحدة دي.
+لو عايز تعدل على صفحة HTML موجودة، هتحتاج على الأرجح تفكها عشان تستخرج النص منها. المجلد
+egبيحتوي على بعض الأمثلة اللي بتشرح إزاي ممكن تعمل كده.
+المثال التالي بينتج صفحة HTML صالحة.
+استخدم strict؛ استخدم warnings؛ استخدم CGI ':standard'؛ استخدم HTML::Rainbow؛ اطبع header()، start_html()، HTML::Rainbow->new->rainbow('hello, world')، end_html();
+من فضلك بلغ عن كل الأخطاء على http://rt.cpan.org/NoAuth/Bugs.html?Dist=HTML-Rainbow|rt.cpan.org
+تأكد إنك بتضمّن الناتج من الأمرين دول:
+perl -MHTML::Rainbow -le 'print $HTML::Rainbow::VERSION' perl -V
+الوحدة دي مخصصة لجون لانج، واحد كنت بشتغل معاه في أيام الويب الأولى. لقيتة في يوم بيكتب HTML بعناية في محرر نصي وبيراجع النتائج في نتسكيب. كان بيحاول يعمل حاجة زي كده، عشان ينشرها على لوحة إعلانات، فكتبت شوية بيرل وحشة عشان أساعده. بعد عشر سنين، أخيراً قدرت أنضف الكود ده.
+ديفيد لاندجرين، حقوق النشر (C) 2005-2009. كل الحقوق محفوظة.
+لو استخدمت الوحدة دي، هكون سعيد جداً لو عرفت. لو عايز تتعرف على التحديثات، ابعتلي رسالة. إنت عارف اسمي الأول، وعارف الدومين بتاعي. تقدر تخمن إيميلي؟
+المكتبة دي برمجيات حرة؛ ممكن تعيد توزيعها وتعدل عليها تحت نفس الشروط زي بيرل نفسها.

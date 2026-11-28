@@ -1,5 +1,6 @@
 """Tokenization and vocabulary handling shared by the model experiments."""
 
+import unicodedata
 from collections import Counter
 
 from src.features import integer_encode
@@ -7,6 +8,21 @@ from src.features import integer_encode
 PAD_TOKEN, UNK_TOKEN, BOS_TOKEN, EOS_TOKEN = "<pad>", "<unk>", "<bos>", "<eos>"
 PAD_ID, UNK_ID, BOS_ID, EOS_ID = 0, 1, 2, 3
 SPECIAL_TOKENS = (PAD_TOKEN, UNK_TOKEN, BOS_TOKEN, EOS_TOKEN)
+
+# Core printable ASCII, 36 standard Arabic letters + Egyptian/borrowed letters,
+# Arabic-Indic digits, Arabic punctuation, Tatweel, and core Tashkeel.
+CORE_CHAR_SEEDS = tuple(dict.fromkeys(
+    [chr(cp) for cp in range(0x20, 0x7F)]
+    + list("ابتثجحخدذرزسشصضطظعغفقكلمنهويءأإآؤئىة")
+    + list("ڤچپگ")
+    + list("٠١٢٣٤٥٦٧٨٩")
+    + list("،؛؟«»…ـ\u064B\u064C\u064D\u064E\u064F\u0650\u0651\u0652")
+))
+
+
+def is_valid_vocab_char(ch):
+    """Reject control, format, surrogate, private-use, and unassigned codepoints."""
+    return len(ch) == 1 and unicodedata.category(ch)[0] != "C"
 
 
 def char_tokenize(text):

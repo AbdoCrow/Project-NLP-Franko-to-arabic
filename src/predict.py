@@ -11,7 +11,7 @@ from torch.nn.utils.rnn import pad_sequence
 from src.evaluate import evaluate_predictions
 from src.models.rnn import Seq2Seq
 from src.preprocessing import normalize_text
-from src.spans import SPAN_CHAR, mask_source_spans, restore_spans
+from src.spans import SPAN_CHAR, load_keep_terms, mask_source_spans, restore_spans
 from src.tokenization import PAD_ID, decode_ids, encode_text, get_tokenizer, invert_vocab
 from src.train import align_char_word_ids
 
@@ -357,16 +357,22 @@ def main():
     parser.add_argument("--length-penalty", type=float, default=0.8)
     parser.add_argument("--no-repeat-ngram", type=int, default=18)
     parser.add_argument("--preserve-english", action="store_true",
-                        help="Also protect ALL-CAPS acronyms and CamelCase tech terms as spans")
+                        help="Interactive demo mode: also protect CLI flags, snake_case, ALL-CAPS, and CamelCase terms")
     parser.add_argument("--keep-terms", type=str, default=None,
                         help="Optional comma-separated terms to keep exact (e.g. 'Java,Python,Docker')")
+    parser.add_argument("--keep-terms-file", type=Path, default=None,
+                        help="Optional newline-separated wordlist to keep exact (Franco collisions filtered)")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
     model, src_vocab, tgt_vocab, tok_name, saved = load_model(args.checkpoint, args.device)
     src_word_vocab = saved.get("src_word_vocab")
     use_spans = saved.get("use_spans", False)
-    extra_terms = [t.strip() for t in args.keep_terms.split(",")] if args.keep_terms else None
+    extra_terms = load_keep_terms(
+        keep_terms=args.keep_terms,
+        keep_terms_file=args.keep_terms_file,
+        base_terms=saved.get("passthrough_terms") if use_spans else None,
+    )
 
     if args.text is not None:
         result = predict_text(

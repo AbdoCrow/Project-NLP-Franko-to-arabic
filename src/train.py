@@ -29,11 +29,13 @@ from src.spans import (
     is_clean_training_pair,
     mask_paired_spans,
     mask_source_spans,
+    mine_passthrough_lexicon,
     restore_spans,
 )
 from src.tokenization import (
     BOS_ID,
     BOS_TOKEN,
+    CORE_CHAR_SEEDS,
     EOS_ID,
     EOS_TOKEN,
     PAD_ID,
@@ -44,6 +46,7 @@ from src.tokenization import (
     encode_text,
     get_tokenizer,
     invert_vocab,
+    is_valid_vocab_char,
 )
 
 
@@ -56,16 +59,58 @@ def seed_everything(seed=42):
         torch.cuda.manual_seed_all(seed)
 
 
+_EDGE_PUNCT = "\"'()[]{}<>.,;:!?،؛؟«»…-_"
+
+
+def _lookup_word_id(token, word_vocab):
+    word_id = word_vocab.get(token)
+    if word_id is not None:
+        return word_id
+    word_id = word_vocab.get(token.lower())
+    if word_id is not None:
+        return word_id
+    stripped = token.strip(_EDGE_PUNCT)
+    if stripped and stripped != token:
+        word_id = word_vocab.get(stripped)
+        if word_id is not None:
+            return word_id
+        word_id = word_vocab.get(stripped.lower())
+        if word_id is not None:
+            return word_id
+    return UNK_ID
+
+
+def _extract_word_tokens(text):
+    """Yield normalized word tokens for building src_word_vocab without edge punctuation."""
+    for raw in text.split():
+        if SPAN_CHAR in raw:
+            for piece in raw.split(SPAN_CHAR):
+                cleaned = piece.strip(_EDGE_PUNCT).lower()
+                if cleaned:
+                    yield cleaned
+            yield SPAN_CHAR
+        else:
+            cleaned = raw.strip(_EDGE_PUNCT).lower()
+            if cleaned:
+                yield cleaned
+
+
 def align_char_word_ids(text, word_vocab, add_eos=True):
     """Map each character to its parent word ID in word_vocab (PAD_ID for spaces and <eos>)."""
     word_ids = [PAD_ID] * len(text)
+    span_word_id = word_vocab.get(SPAN_CHAR, UNK_ID)
     for match in re.finditer(r"\S+", text):
         raw_word = match.group(0)
-        word_id = word_vocab.get(raw_word)
-        if word_id is None:
-            word_id = word_vocab.get(raw_word.lower(), UNK_ID)
-        for pos in range(match.start(), match.end()):
-            word_ids[pos] = word_id
+        start, end = match.start(), match.end()
+        if SPAN_CHAR in raw_word:
+            cleaned = raw_word.replace(SPAN_CHAR, "")
+            non_span_id = _lookup_word_id(cleaned, word_vocab) if cleaned else span_word_id
+            for offset, ch in enumerate(raw_word):
+                word_ids[start + offset] = span_word_id if ch == SPAN_CHAR else non_span_id
+        else:
+            word_id = _lookup_word_id(raw_word, word_vocab)
+            for pos in range(start, end):
+                word_ids[pos] = word_id
     if add_eos:
         word_ids.append(PAD_ID)
     return word_ids
@@ -721,24 +766,27 @@ def _atomic_torch_save(payload, path):
     tmp.replace(path)
 
 
-def _vocab_from_counter(counts, min_freq=1, max_size=None):
+def _vocab_from_counter(counts, min_freq=1, max_size=None, seed_tokens=(), token_filter=None):
     vocab = {PAD_TOKEN: PAD_ID, UNK_TOKEN: UNK_ID, BOS_TOKEN: BOS_ID, EOS_TOKEN: EOS_ID}
     candidates = [
         (token, count)
         for token, count in counts.items()
-        if count >= min_freq and token not in vocab
+        if count >= min_freq and token not in vocab and (token_filter is None or token_filter(token))
     ]
     candidates.sort(key=lambda item: (-item[1], item[0]))
     if max_size is not None:
         candidates = candidates[: max_size - len(vocab)]
     for token, _ in candidates:
         vocab[token] = len(vocab)
+    for token in seed_tokens:
+        if token not in vocab and (max_size is None or len(vocab) < max_size):
+            vocab[token] = len(vocab)
     return vocab
 
 
-def build_streaming_vocabs(train_path, char_min_freq=100, word_min_freq=5,
-                           word_max_size=25000, use_spans=False):
-    """Stream train.jsonl once to build Franco/Egyptian char vocabs and a capped Franco word vocab."""
+def build_streaming_vocabs(train_path, char_min_freq=25, word_min_freq=5,
+                           word_max_size=25000, use_spans=False, extra_terms=None):
+    """Stream train.jsonl once to build seeded Franco/Egyptian char vocabs and a capped Franco word vocab."""
     src_chars, tgt_chars, src_words = Counter(), Counter(), Counter()
     with Path(train_path).open("r", encoding="utf-8") as stream:
         for line in stream:
@@ -747,13 +795,17 @@ def build_streaming_vocabs(train_path, char_min_freq=100, word_min_freq=5,
             if use_spans:
                 if not is_clean_training_pair(fr, eg):
                     continue
-                fr, eg, _ = mask_paired_spans(fr, eg)
+                fr, eg, _ = mask_paired_spans(fr, eg, extra_terms=extra_terms)
             src_chars.update(fr)
             tgt_chars.update(eg)
-            src_words.update(fr.lower().split())
+            src_words.update(_extract_word_tokens(fr))
 
-    src_vocab = _vocab_from_counter(src_chars, min_freq=char_min_freq)
-    tgt_vocab = _vocab_from_counter(tgt_chars, min_freq=char_min_freq)
+    src_vocab = _vocab_from_counter(
+        src_chars, min_freq=char_min_freq, seed_tokens=CORE_CHAR_SEEDS, token_filter=is_valid_vocab_char
+    )
+    tgt_vocab = _vocab_from_counter(
+        tgt_chars, min_freq=char_min_freq, seed_tokens=CORE_CHAR_SEEDS, token_filter=is_valid_vocab_char
+    )
     src_word_vocab = _vocab_from_counter(src_words, min_freq=word_min_freq, max_size=word_max_size)
     if use_spans:
         for vocab in (src_vocab, tgt_vocab, src_word_vocab):
@@ -853,14 +905,16 @@ def evaluate_streaming_split(model, path, src_vocab, tgt_vocab, tokenizer_name, 
 def evaluate_generation_with_spans(model, raw_examples, src_vocab, tgt_vocab, device,
                                    src_word_vocab=None, batch_size=256, beam_size=1,
                                    length_penalty=0.8, no_repeat_ngram_size=18,
-                                   preserve_english=False):
+                                   preserve_english=False, extra_terms=None):
     """Evaluate Franco-only span-masked generation against unmasked Egyptian references."""
     model.eval()
     itos = invert_vocab(tgt_vocab)
     masked_rows = []
     span_lists = []
     for row in raw_examples:
-        fr_masked, spans = mask_source_spans(row["Franco"], preserve_english=preserve_english)
+        fr_masked, spans = mask_source_spans(
+            row["Franco"], preserve_english=preserve_english, extra_terms=extra_terms
+        )
         masked_rows.append({
             "ID": row["ID"],
             "part": row["part"],
@@ -975,7 +1029,7 @@ def fit_streaming(
     num_layers=1,
     embedding_dim=128,
     word_embedding_dim=64,
-    char_min_freq=100,
+    char_min_freq=25,
     word_min_freq=5,
     word_max_size=25000,
     dropout=0.1,
@@ -1008,6 +1062,7 @@ def fit_streaming(
         tgt_vocab = saved["tgt_vocab"]
         src_word_vocab = saved["src_word_vocab"]
         use_spans = saved.get("use_spans", use_spans)
+        passthrough_terms = saved.get("passthrough_terms")
         scheduler_type = saved.get("scheduler_type", scheduler_type)
         warmup_chunks = saved.get("warmup_chunks", warmup_chunks)
         min_lr = saved.get("min_lr", min_lr)
@@ -1034,17 +1089,20 @@ def fit_streaming(
         )
     else:
         t0 = time.perf_counter()
+        passthrough_terms = mine_passthrough_lexicon(train_path) if use_spans else None
         src_vocab, tgt_vocab, src_word_vocab = build_streaming_vocabs(
             train_path,
             char_min_freq=char_min_freq,
             word_min_freq=word_min_freq,
             word_max_size=word_max_size,
             use_spans=use_spans,
+            extra_terms=passthrough_terms,
         )
         _log_line(
             f"Built vocabs in {time.perf_counter()-t0:.1f}s -> "
             f"Franco chars={len(src_vocab)}, Egyptian chars={len(tgt_vocab)}, "
-            f"Franco words={len(src_word_vocab)}, spans={use_spans} (RSS={_rss_mb():.0f}MB)",
+            f"Franco words={len(src_word_vocab)}, spans={use_spans}, "
+            f"passthrough={len(passthrough_terms) if passthrough_terms else 0} (RSS={_rss_mb():.0f}MB)",
             log_path,
         )
         model = Seq2Seq(
@@ -1081,7 +1139,7 @@ def fit_streaming(
     if use_spans:
         val_paired = []
         for r in val_raw:
-            fr_m, eg_m, _ = mask_paired_spans(r["Franco"], r["Egyptian"])
+            fr_m, eg_m, _ = mask_paired_spans(r["Franco"], r["Egyptian"], extra_terms=passthrough_terms)
             val_paired.append({"ID": r["ID"], "part": r["part"], "Franco": fr_m, "Egyptian": eg_m})
         val_enc_loss = encode_examples(
             val_paired, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
@@ -1111,7 +1169,7 @@ def fit_streaming(
                     fr, eg = row["Franco"], row["Egyptian"]
                     if not is_clean_training_pair(fr, eg):
                         continue
-                    fr_m, eg_m, _ = mask_paired_spans(fr, eg)
+                    fr_m, eg_m, _ = mask_paired_spans(fr, eg, extra_terms=passthrough_terms)
                     if augment_arabizi:
                         fr_m = augment_franco_for_training(fr_m, eg_m, aug_rng, prob=0.15)
                     prepared.append({
@@ -1175,6 +1233,7 @@ def fit_streaming(
                         model, val_raw, src_vocab, tgt_vocab, device,
                         src_word_vocab=src_word_vocab, batch_size=batch_size,
                         beam_size=1, no_repeat_ngram_size=18,
+                        extra_terms=passthrough_terms,
                     )
                     span_str = f" | spans={val_metrics['protected_span_exact_rate']:.1%}"
                 else:
@@ -1210,6 +1269,7 @@ def fit_streaming(
                         "tokenizer_name": "char",
                         "src_word_vocab": src_word_vocab,
                         "use_spans": use_spans,
+                        "passthrough_terms": passthrough_terms,
                         "scheduler_type": scheduler_type,
                         "warmup_chunks": warmup_chunks,
                         "min_lr": min_lr,
@@ -1240,6 +1300,7 @@ def fit_streaming(
                             "tokenizer_name": "char",
                             "src_word_vocab": src_word_vocab,
                             "use_spans": use_spans,
+                            "passthrough_terms": passthrough_terms,
                             "epoch": epoch,
                             "chunk": chunk_num,
                             "metrics": val_metrics,
@@ -1281,6 +1342,7 @@ def fit_streaming(
                 model, val_raw, src_vocab, tgt_vocab, device,
                 src_word_vocab=src_word_vocab, batch_size=batch_size,
                 beam_size=4, no_repeat_ngram_size=18,
+                extra_terms=passthrough_terms,
             )
             final_report["val_2k_beam4"] = val_2k_beam
             final_report["val_2k_beam4_slices"] = evaluate_slices(val_2k_records)
@@ -1291,6 +1353,7 @@ def fit_streaming(
                 model, val_10k_raw, src_vocab, tgt_vocab, device,
                 src_word_vocab=src_word_vocab, batch_size=batch_size,
                 beam_size=1, no_repeat_ngram_size=18,
+                extra_terms=passthrough_terms,
             )
             final_report["val_10k_greedy"] = val_10k_greedy
             final_report["val_10k_greedy_slices"] = evaluate_slices(val_10k_records)
@@ -1305,6 +1368,7 @@ def fit_streaming(
                     model, shared_raw, src_vocab, tgt_vocab, device,
                     src_word_vocab=src_word_vocab, batch_size=batch_size,
                     beam_size=4, no_repeat_ngram_size=18,
+                    extra_terms=passthrough_terms,
                 )
             else:
                 shared_enc = encode_examples(
@@ -1338,7 +1402,7 @@ def fit_streaming(
         out = predict_text(
             sent, model, src_vocab, tgt_vocab, "char",
             src_word_vocab=src_word_vocab, use_spans=use_spans,
-            beam_size=4, no_repeat_ngram_size=18,
+            extra_terms=passthrough_terms, beam_size=4, no_repeat_ngram_size=18,
         )
         pdf_preds[sent] = out
         _log_line(f"  PDF: {sent} -> {out['text']} (hit_limit={out['hit_decode_limit']})", log_path)
@@ -1352,7 +1416,7 @@ def fit_streaming(
             t4_pred = predict_text(
                 t4_rows[0]["Franco"], model, src_vocab, tgt_vocab, "char",
                 src_word_vocab=src_word_vocab, use_spans=use_spans,
-                beam_size=4, no_repeat_ngram_size=18,
+                extra_terms=passthrough_terms, beam_size=4, no_repeat_ngram_size=18,
             )
             t4_metrics = evaluate_predictions(
                 [normalize_text(t4_pred["text"])], [normalize_text(t4_rows[0]["Egyptian"])]
@@ -1374,12 +1438,14 @@ def fit_streaming(
             p_default = predict_text(
                 fr, model, src_vocab, tgt_vocab, "char",
                 src_word_vocab=src_word_vocab, use_spans=use_spans,
-                preserve_english=False, beam_size=4, no_repeat_ngram_size=18,
+                extra_terms=passthrough_terms, preserve_english=False,
+                beam_size=4, no_repeat_ngram_size=18,
             )
             p_eng = predict_text(
                 fr, model, src_vocab, tgt_vocab, "char",
                 src_word_vocab=src_word_vocab, use_spans=use_spans,
-                preserve_english=True, beam_size=4, no_repeat_ngram_size=18,
+                extra_terms=passthrough_terms, preserve_english=True,
+                beam_size=4, no_repeat_ngram_size=18,
             )
             extra_out.append({
                 "Franco": fr,

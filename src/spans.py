@@ -1,6 +1,10 @@
-"""Protected span masking/restoration, training pair filtering, and Arabizi augmentation."""
+"""Protected span masking/restoration, corpus pass-through mining, and Arabizi augmentation."""
 
+import json
 import re
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
 
 # Private-Use sentinel character (1 token, never collides with normal Franco/Arabic text).
 SPAN_CHAR = "\uE000"
@@ -8,17 +12,40 @@ SPAN_CHAR = "\uE000"
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
 _LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
 _ARABIC_PREFIX_DIGIT_RE = re.compile(r"^(?:El|Al|Wel|Bel|Fel|Lel)[0-9]")
+_PASSTHROUGH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9+#.-]{1,23}(?![A-Za-z0-9_])")
+
+_KNOWN_FILE_EXTS = (
+    r"py|js|ts|tsx|jsx|java|cpp|cc|cxx|hpp|c|h|cs|go|rs|rb|php|sh|bat|ps1|"
+    r"json|yaml|yml|toml|ini|xml|csv|tsv|txt|pdf|pptx|ppt|docx|doc|xlsx|xls|"
+    r"html|htm|css|scss|md|sql|log|zip|tar|gz|rar|exe|dll|png|jpg|jpeg|gif|svg|"
+    r"mp4|mp3|wav|pt|pth|ckpt|onnx|ipynb"
+)
+
+# High-frequency Egyptian Franco words that collide with English/Latin words.
+FRANCO_COLLISION_BLOCKLIST = frozenset({
+    "el", "al", "ana", "enta", "enti", "howa", "heya", "ehna", "men", "min",
+    "fe", "fi", "bas", "la", "ma", "ya", "da", "di", "de", "eh", "oh", "ah",
+    "aw", "law", "kol", "tab", "had", "mat", "can", "kan", "mesh", "msh",
+    "hat", "far", "ram", "ban", "bar", "war", "tar", "dam", "gam", "sal",
+    "mal", "hal", "bal", "dal", "gal", "sin", "bin", "din", "fin", "man",
+    "yom", "nom", "bad", "sad", "mad", "hot", "bet", "her", "sir", "was",
+    "has", "may", "say", "ash", "bat", "fat", "ham", "jar", "lap", "lot",
+    "pad", "pat", "rat", "raw", "rob", "sat", "saw", "shy", "tan", "tap",
+    "tin", "ton", "yam",
+})
 
 # Tier 1: competition-safe structured spans (never touch Arabizi digits embedded in words).
 _TIER1_PATTERNS = [
     # URLs and emails
     r"https?://[^\s<>\"')\]،؛؟]+|www\.[^\s<>\"')\]،؛؟]+",
     r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
-    # Windows and multi-segment Unix file paths
+    # Localhost host:port, Windows, absolute Unix, and relative file paths with known extensions
+    r"\blocalhost:[0-9]{2,5}\b",
     r"[A-Za-z]:\\[^\s\"'،؛؟<>|]+",
     r"(?<![A-Za-z0-9])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+",
+    rf"\b[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)+\.(?:{_KNOWN_FILE_EXTS})\b",
     # Filenames with common extensions (including leading-dot like .pptx)
-    r"(?<![A-Za-z0-9])(?:[A-Za-z0-9_-]*)\.(?:py|js|ts|tsx|jsx|java|cpp|cc|cxx|hpp|c|h|cs|go|rs|rb|php|sh|bat|ps1|json|yaml|yml|toml|ini|xml|csv|tsv|txt|pdf|pptx|ppt|docx|doc|xlsx|xls|html|htm|css|scss|md|sql|log|zip|tar|gz|rar|exe|dll|png|jpg|jpeg|gif|svg|mp4|mp3|wav|pt|pth|ckpt|onnx|ipynb)\b",
+    rf"(?<![A-Za-z0-9])(?:[A-Za-z0-9_-]*)\.(?:{_KNOWN_FILE_EXTS})\b",
     # Web domains
     r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|edu|gov|io|ai|eg|co|uk|dev|app)\b",
     # Code / complexity / slash-acronym / tech-version tokens
@@ -40,14 +67,98 @@ _TIER1_PATTERNS = [
 ]
 STRUCTURED_SPAN_RE = re.compile("|".join(_TIER1_PATTERNS))
 
-# Tier 2: ALL-CAPS acronyms and CamelCase / mixed-alphanumeric tech names (optional at inference).
+# Tier 2: interactive-demo English/code spans (CLI flags, snake_case, ALL-CAPS, CamelCase).
 _TIER2_PATTERNS = [
+    r"(?<![A-Za-z0-9-])--[A-Za-z][A-Za-z0-9-]*",
+    r"\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b",
     r"\b[A-Z]{2,6}s?\b",
     r"\b[A-Za-z]*[a-z][A-Z][A-Za-z]*\b",
     r"\b[A-Z][A-Za-z]*-[A-Z][A-Za-z]*\b",
     r"\b[A-Z][a-z]+[014][A-Za-z0-9]*\b",
 ]
 ENGLISH_TECH_SPAN_RE = re.compile("|".join(_TIER2_PATTERNS))
+
+
+@lru_cache(maxsize=16)
+def _compile_terms_pattern(terms_tuple):
+    parts = []
+    for term in terms_tuple:
+        prefix = r"\b" if term[0].isalnum() else ""
+        suffix = r"\b" if term[-1].isalnum() else ""
+        parts.append(prefix + re.escape(term) + suffix)
+    return re.compile("|".join(parts))
+
+
+def load_keep_terms(keep_terms=None, keep_terms_file=None, base_terms=None):
+    """Merge base pass-through terms, wordlist file (collision-filtered), and explicit CLI overrides."""
+    merged = []
+    seen = set()
+
+    def _add(term):
+        cleaned = term.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            merged.append(cleaned)
+
+    if base_terms:
+        for term in base_terms:
+            _add(term)
+
+    if keep_terms_file is not None:
+        with Path(keep_terms_file).open("r", encoding="utf-8-sig") as stream:
+            for raw_line in stream:
+                term = raw_line.split("#", 1)[0].strip()
+                if not term:
+                    continue
+                if " " not in term and not term.isupper() and term.lower() in FRANCO_COLLISION_BLOCKLIST:
+                    continue
+                _add(term)
+
+    if keep_terms:
+        items = keep_terms.split(",") if isinstance(keep_terms, str) else keep_terms
+        for term in items:
+            _add(term)
+
+    return merged or None
+
+
+def mine_passthrough_lexicon(train_path, min_freq=50, min_rate=0.85, max_terms=500):
+    """Mine competition-safe pass-through Latin tokens strictly from the training split."""
+    total_counts = Counter()
+    kept_counts = Counter()
+    with Path(train_path).open("r", encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            franco, egyptian = row["Franco"], row["Egyptian"]
+            if not is_clean_training_pair(franco, egyptian):
+                continue
+            seen_in_row = set()
+            for match in _PASSTHROUGH_TOKEN_RE.finditer(franco):
+                token = match.group(0).rstrip(".")
+                if len(token) < 2 or token in seen_in_row:
+                    continue
+                if not token.isupper() and token.lower() in FRANCO_COLLISION_BLOCKLIST:
+                    continue
+                if STRUCTURED_SPAN_RE.fullmatch(token):
+                    continue
+                seen_in_row.add(token)
+                total_counts[token] += 1
+                pos = egyptian.find(token)
+                while pos != -1:
+                    if _has_clean_boundaries(egyptian, pos, len(token)):
+                        kept_counts[token] += 1
+                        break
+                    pos = egyptian.find(token, pos + 1)
+
+    selected = [
+        (token, count)
+        for token, count in total_counts.items()
+        if count >= min_freq and (kept_counts[token] / count) >= min_rate
+    ]
+    selected.sort(key=lambda item: (-item[1], item[0]))
+    if max_terms is not None:
+        selected = selected[:max_terms]
+    return [token for token, _ in selected]
 
 
 def _trim_match_span(text, start, end):
@@ -67,14 +178,9 @@ def _collect_candidate_spans(text, preserve_english=False, extra_terms=None):
     candidates = []
 
     if extra_terms:
-        terms = sorted({t.strip() for t in extra_terms if t and t.strip()}, key=len, reverse=True)
+        terms = tuple(sorted({t.strip() for t in extra_terms if t and t.strip()}, key=len, reverse=True))
         if terms:
-            pattern = re.compile(
-                "|".join(
-                    (r"\b" + re.escape(t) + r"\b" if t[0].isalnum() and t[-1].isalnum() else re.escape(t))
-                    for t in terms
-                )
-            )
+            pattern = _compile_terms_pattern(terms)
             for match in pattern.finditer(text):
                 candidates.append((match.start(), match.end()))
 
@@ -130,9 +236,9 @@ def _has_clean_boundaries(text, pos, length):
     return True
 
 
-def mask_paired_spans(franco, egyptian):
+def mask_paired_spans(franco, egyptian, extra_terms=None):
     """Replace candidate spans with SPAN_CHAR in both strings only when identical spans align in order."""
-    candidates = _collect_candidate_spans(franco, preserve_english=True)
+    candidates = _collect_candidate_spans(franco, preserve_english=True, extra_terms=extra_terms)
     if not candidates:
         return franco, egyptian, []
 

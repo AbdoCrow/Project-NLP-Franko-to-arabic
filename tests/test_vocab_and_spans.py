@@ -140,6 +140,63 @@ class SpanAndLexiconTests(unittest.TestCase):
             self.assertEqual(fr_m, f"el {SPAN_CHAR} sha3'al 3ala el laptop")
             self.assertEqual(eg_m, f"الـ {SPAN_CHAR} شغال على اللابتوب")
 
+    def test_kebab_case_packages_protected_while_franco_hyphen_prefixes_excluded(self):
+        from src.lexicons import ENGLISH_WORDS, FRANCO_COLLISION_BLOCKLIST, FRANCO_HYPHEN_PREFIXES
+
+        self.assertTrue(ENGLISH_WORDS.isdisjoint(FRANCO_COLLISION_BLOCKLIST))
+        self.assertIn("el", FRANCO_HYPHEN_PREFIXES)
+
+        text = (
+            "ben langchain-openai w scikit-learn bas el-gam3a wel-beit bel-lel "
+            "fel-lab lel-model be-shakl El-Tejareb w ba3d-keda w Re-ID"
+        )
+        _, spans = mask_source_spans(text, preserve_english=True)
+        self.assertEqual(spans, ["langchain-openai", "scikit-learn", "Re-ID"])
+
+    def test_preserve_english_words_merges_phrases_without_touching_franco(self):
+        sentence = (
+            "Embare7 kont ba7awel a5alles el integration beta3et el LangGraph agent ma3 Hashem's retriever, "
+            "bas kol ma a3mel test lel RAG pipeline a2abel edge case gedida, fa kont lazm a3mel debugging lel "
+            "query rewriting w ashof leh the retrieval results mesh matching the conversation context, w fe nafs "
+            "el wa2t Khaled kan byghayar fel memory interface, fa el state kan byeboz menna, w lama 3amalna merge "
+            "lel branches la2ena en fe dependency conflicts ben langchain-openai w ba2y el packages, fa 2arrarna "
+            "ne3mel a5er validation 3ala the entire pipeline before submitting anything."
+        )
+        _, spans = mask_source_spans(sentence, preserve_english_words=True)
+        self.assertEqual(
+            spans,
+            [
+                "integration",
+                "LangGraph agent",
+                "retriever",
+                "test",
+                "RAG pipeline",
+                "edge case",
+                "debugging",
+                "query rewriting",
+                "the retrieval results",
+                "matching the conversation context",
+                "memory interface",
+                "state",
+                "merge",
+                "branches",
+                "dependency conflicts",
+                "langchain-openai",
+                "packages",
+                "validation",
+                "the entire pipeline before submitting anything",
+            ],
+        )
+        # Pure Franco sentences produce zero English-word spans.
+        for franco_only in (
+            "ana 3ayza aroo7 el gam3a",
+            "enta 3amel eh?",
+            "ana mesh fahma el mawdoo3",
+            "momken tes3edny?",
+        ):
+            _, empty_spans = mask_source_spans(franco_only, preserve_english_words=True)
+            self.assertEqual(empty_spans, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

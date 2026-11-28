@@ -20,7 +20,7 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-from src.evaluate import evaluate_predictions
+from src.evaluate import evaluate_predictions, evaluate_slices
 from src.examples import iter_examples
 from src.preprocessing import normalize_text
 from src.spans import (
@@ -107,7 +107,7 @@ def load_jsonl_split(path, max_examples=None, seed=42):
 
 
 def _text_digest(text):
-    return hashlib.sha256(normalize_text(text).encode("utf-8")).digest()[:16]
+    return hashlib.sha256(normalize_text(text).lower().encode("utf-8")).digest()[:16]
 
 
 def _collect_split_keys(path):
@@ -147,10 +147,10 @@ def prepare_splits(
     val_size=2000,
     test_size=2000,
     val_parent_ratio=0.10,
-    max_chars=250,
+    max_chars=300,
     min_chars=3,
-    min_ratio=0.50,
-    max_ratio=1.35,
+    min_ratio=0.55,
+    max_ratio=1.30,
     seed=42,
 ):
     """Build strictly disjoint train.jsonl, val.jsonl, and untouched test.jsonl files."""
@@ -162,14 +162,14 @@ def prepare_splits(
     test_pool, test_scanned, test_eligible = [], 0, 0
     for row in iter_examples(dev_source):
         test_scanned += 1
-        franco = " ".join(row["source"][:-1])
-        egyptian = " ".join(row["target"][1:-1])
+        franco = normalize_text(" ".join(row["source"][:-1]))
+        egyptian = normalize_text(" ".join(row["target"][1:-1]))
         if min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars:
             test_eligible += 1
             item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
             _reservoir_add(test_pool, test_eligible, item, test_size, test_rng)
     test_rng.shuffle(test_pool)
-    test_sources = {normalize_text(row["Franco"]) for row in test_pool}
+    test_sources = {normalize_text(row["Franco"]).lower() for row in test_pool}
 
     # 2. Partition train.examples.jsonl.gz by parent ID hash into train vs val pools.
     train_rng = random.Random(seed)
@@ -180,6 +180,7 @@ def prepare_splits(
         "train_source_scanned": 0,
         "skipped_test_overlap": 0,
         "skipped_length_bounds": 0,
+        "train_skipped_fallback": 0,
         "train_skipped_ratio": 0,
         "train_eligible": 0,
         "val_eligible": 0,
@@ -189,12 +190,12 @@ def prepare_splits(
 
     for row in iter_examples(train_source):
         stats["train_source_scanned"] += 1
-        franco = " ".join(row["source"][:-1])
-        egyptian = " ".join(row["target"][1:-1])
+        franco = normalize_text(" ".join(row["source"][:-1]))
+        egyptian = normalize_text(" ".join(row["target"][1:-1]))
         if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
             stats["skipped_length_bounds"] += 1
             continue
-        if normalize_text(franco) in test_sources:
+        if franco.lower() in test_sources:
             stats["skipped_test_overlap"] += 1
             continue
 
@@ -203,6 +204,9 @@ def prepare_splits(
             stats["val_eligible"] += 1
             _reservoir_add(val_pool, stats["val_eligible"], item, val_size, val_rng)
         else:
+            if row.get("fallback"):
+                stats["train_skipped_fallback"] += 1
+                continue
             ratio = len(egyptian) / max(len(franco), 1)
             if ratio < min_ratio or ratio > max_ratio:
                 stats["train_skipped_ratio"] += 1
@@ -212,10 +216,10 @@ def prepare_splits(
 
     val_rng.shuffle(val_pool)
     train_rng.shuffle(train_pool)
-    val_sources = {normalize_text(row["Franco"]) for row in val_pool}
+    val_sources = {normalize_text(row["Franco"]).lower() for row in val_pool}
 
-    # Drop any sampled training sentence that shares exact normalized Franco text with val.
-    filtered_train = [row for row in train_pool if normalize_text(row["Franco"]) not in val_sources]
+    # Drop any sampled training sentence that shares case-insensitive normalized Franco text with val.
+    filtered_train = [row for row in train_pool if normalize_text(row["Franco"]).lower() not in val_sources]
     stats["train_dropped_val_overlap"] = len(train_pool) - len(filtered_train)
     train_pool = filtered_train[:train_size]
     if len(train_pool) < train_size or len(val_pool) < val_size or len(test_pool) < test_size:
@@ -253,10 +257,10 @@ def prepare_full_splits(
     dev_source="data/dev.examples.jsonl.gz",
     output_dir="data/splits_full",
     val_parent_ratio=0.10,
-    max_chars=250,
+    max_chars=300,
     min_chars=3,
-    min_ratio=0.50,
-    max_ratio=1.35,
+    min_ratio=0.55,
+    max_ratio=1.30,
     num_shuffle_buckets=32,
     seed=42,
 ):
@@ -275,6 +279,7 @@ def prepare_full_splits(
         "skipped_length_bounds": 0,
         "skipped_test_overlap": 0,
         "val_count": 0,
+        "train_skipped_fallback": 0,
         "train_skipped_ratio": 0,
         "train_candidates": 0,
         "train_dropped_val_overlap": 0,
@@ -287,8 +292,8 @@ def prepare_full_splits(
     with test_tmp.open("w", encoding="utf-8", newline="\n") as test_stream:
         for row in iter_examples(dev_source):
             stats["dev_source_scanned"] += 1
-            franco = " ".join(row["source"][:-1])
-            egyptian = " ".join(row["target"][1:-1])
+            franco = normalize_text(" ".join(row["source"][:-1]))
+            egyptian = normalize_text(" ".join(row["target"][1:-1]))
             if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
                 stats["test_skipped_length_bounds"] += 1
                 continue
@@ -309,8 +314,8 @@ def prepare_full_splits(
             with val_tmp.open("w", encoding="utf-8", newline="\n") as val_stream:
                 for row in iter_examples(train_source):
                     stats["train_source_scanned"] += 1
-                    franco = " ".join(row["source"][:-1])
-                    egyptian = " ".join(row["target"][1:-1])
+                    franco = normalize_text(" ".join(row["source"][:-1]))
+                    egyptian = normalize_text(" ".join(row["target"][1:-1]))
                     if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
                         stats["skipped_length_bounds"] += 1
                         continue
@@ -326,6 +331,9 @@ def prepare_full_splits(
                         val_stream.write(line_str)
                         stats["val_count"] += 1
                     else:
+                        if row.get("fallback"):
+                            stats["train_skipped_fallback"] += 1
+                            continue
                         ratio = len(egyptian) / max(len(franco), 1)
                         if ratio < min_ratio or ratio > max_ratio:
                             stats["train_skipped_ratio"] += 1
@@ -1269,29 +1277,31 @@ def fit_streaming(
     if skip_test_eval:
         # Locked-test mode: evaluate strictly on validation data & stress tests only.
         if use_spans:
-            val_2k_beam, _ = evaluate_generation_with_spans(
+            val_2k_beam, val_2k_records = evaluate_generation_with_spans(
                 model, val_raw, src_vocab, tgt_vocab, device,
                 src_word_vocab=src_word_vocab, batch_size=batch_size,
                 beam_size=4, no_repeat_ngram_size=18,
             )
             final_report["val_2k_beam4"] = val_2k_beam
+            final_report["val_2k_beam4_slices"] = evaluate_slices(val_2k_records)
             _log_line(f"FINAL Val 2K (Beam=4): {json.dumps(val_2k_beam)}", log_path)
 
             val_10k_raw = _sample_jsonl_split(val_path, 10000, seed=seed + 99)
-            val_10k_greedy, _ = evaluate_generation_with_spans(
+            val_10k_greedy, val_10k_records = evaluate_generation_with_spans(
                 model, val_10k_raw, src_vocab, tgt_vocab, device,
                 src_word_vocab=src_word_vocab, batch_size=batch_size,
                 beam_size=1, no_repeat_ngram_size=18,
             )
             final_report["val_10k_greedy"] = val_10k_greedy
+            final_report["val_10k_greedy_slices"] = evaluate_slices(val_10k_records)
             _log_line(f"FINAL Val 10K (Greedy): {json.dumps(val_10k_greedy)}", log_path)
-            del val_10k_raw
+            del val_10k_raw, val_10k_records
             gc.collect()
     else:
         if shared_test_path and Path(shared_test_path).exists():
             shared_raw = load_jsonl_split(shared_test_path)
             if use_spans:
-                shared_metrics, _ = evaluate_generation_with_spans(
+                shared_metrics, shared_records = evaluate_generation_with_spans(
                     model, shared_raw, src_vocab, tgt_vocab, device,
                     src_word_vocab=src_word_vocab, batch_size=batch_size,
                     beam_size=4, no_repeat_ngram_size=18,
@@ -1300,13 +1310,14 @@ def fit_streaming(
                 shared_enc = encode_examples(
                     shared_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
                 )
-                shared_metrics, _ = evaluate_generation(
+                shared_metrics, shared_records = evaluate_generation(
                     model, shared_enc, tgt_vocab, "char", device, batch_size=batch_size
                 )
                 del shared_enc
             final_report["shared_2k_test"] = shared_metrics
+            final_report["shared_2k_test_slices"] = evaluate_slices(shared_records)
             _log_line(f"FINAL Shared 2K Test: {json.dumps(shared_metrics)}", log_path)
-            del shared_raw
+            del shared_raw, shared_records
             gc.collect()
 
         if test_path and Path(test_path).exists() and not use_spans:
@@ -1394,7 +1405,7 @@ def main():
     parser.add_argument("--train-size", type=int, default=100000)
     parser.add_argument("--val-size", type=int, default=2000)
     parser.add_argument("--test-size", type=int, default=2000)
-    parser.add_argument("--max-chars", type=int, default=250)
+    parser.add_argument("--max-chars", type=int, default=300)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--train-path", type=Path, default=Path("data/splits_full/train.jsonl"))
     parser.add_argument("--val-path", type=Path, default=Path("data/splits_full/val.jsonl"))

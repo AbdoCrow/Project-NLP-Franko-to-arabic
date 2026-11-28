@@ -141,10 +141,18 @@ class SpanAndLexiconTests(unittest.TestCase):
             self.assertEqual(eg_m, f"الـ {SPAN_CHAR} شغال على اللابتوب")
 
     def test_kebab_case_packages_protected_while_franco_hyphen_prefixes_excluded(self):
-        from src.lexicons import ENGLISH_WORDS, FRANCO_COLLISION_BLOCKLIST, FRANCO_HYPHEN_PREFIXES
+        from src.lexicons import FRANCO_COLLISION_BLOCKLIST, FRANCO_HYPHEN_PREFIXES, is_english_word
 
-        self.assertTrue(ENGLISH_WORDS.isdisjoint(FRANCO_COLLISION_BLOCKLIST))
         self.assertIn("el", FRANCO_HYPHEN_PREFIXES)
+        self.assertIn("elly", FRANCO_COLLISION_BLOCKLIST)
+        self.assertIn("gay", FRANCO_COLLISION_BLOCKLIST)
+        self.assertFalse(is_english_word("elly"))
+        self.assertFalse(is_english_word("gay"))
+        self.assertFalse(is_english_word("lama"))
+        self.assertTrue(is_english_word("charger"))
+        self.assertTrue(is_english_word("receptionist"))
+        self.assertTrue(is_english_word("rollback"))
+        self.assertTrue(is_english_word("java"))
 
         text = (
             "ben langchain-openai w scikit-learn bas el-gam3a wel-beit bel-lel "
@@ -154,7 +162,7 @@ class SpanAndLexiconTests(unittest.TestCase):
         self.assertEqual(spans, ["langchain-openai", "scikit-learn", "Re-ID"])
 
     def test_preserve_english_words_merges_phrases_without_touching_franco(self):
-        sentence = (
+        sentence_1 = (
             "Embare7 kont ba7awel a5alles el integration beta3et el LangGraph agent ma3 Hashem's retriever, "
             "bas kol ma a3mel test lel RAG pipeline a2abel edge case gedida, fa kont lazm a3mel debugging lel "
             "query rewriting w ashof leh the retrieval results mesh matching the conversation context, w fe nafs "
@@ -162,9 +170,9 @@ class SpanAndLexiconTests(unittest.TestCase):
             "lel branches la2ena en fe dependency conflicts ben langchain-openai w ba2y el packages, fa 2arrarna "
             "ne3mel a5er validation 3ala the entire pipeline before submitting anything."
         )
-        _, spans = mask_source_spans(sentence, preserve_english_words=True)
+        _, spans_1 = mask_source_spans(sentence_1, preserve_english_words=True)
         self.assertEqual(
-            spans,
+            spans_1,
             [
                 "integration",
                 "LangGraph agent",
@@ -187,15 +195,80 @@ class SpanAndLexiconTests(unittest.TestCase):
                 "the entire pipeline before submitting anything",
             ],
         )
+
+        # Regression test: charger/reception/rollback/credentials/chatbot/stale/incident stress sentence.
+        sentence_2 = (
+            "Kont nazl ageeb charger men el reception, fa la2et el security byes2alni leh ana wa2ef "
+            "ganb el elevator mn se3et el sob7, oltelo ana aslan kont gay a3mel deployment lel production "
+            "bas el CI pipeline 3amal rollback 3ashan wa7ed 3amel commit lel config file w neseel yeshil "
+            "hardcoded credentials, el aghrab en lama fata7na el logs la2ena en el chatbot kan بيرد "
+            "3ala questions men version adema lel rulebook, fa etla3 en the retriever cache kan stale "
+            "w el query rewriting kan by7awel that rule le query ghalat 5ales, w fe nos el investigation "
+            "el receptionist dakhala 2aletlna en el charger elly benedawar 3aleh kan ma3ana men el awel "
+            "bas e7na 3amleen incident report 3aleh."
+        )
+        _, spans_2 = mask_source_spans(sentence_2, preserve_english_words=True)
+        self.assertEqual(
+            spans_2,
+            [
+                "charger",
+                "reception",
+                "security",
+                "elevator",
+                "deployment",
+                "production",
+                "CI pipeline",
+                "rollback",
+                "commit",
+                "config file",
+                "hardcoded credentials",
+                "logs",
+                "chatbot",
+                "questions",
+                "version",
+                "rulebook",
+                "the retriever cache",
+                "stale",
+                "query rewriting",
+                "that rule",
+                "query",
+                "investigation",
+                "receptionist",
+                "charger",
+                "incident report",
+            ],
+        )
+
         # Pure Franco sentences produce zero English-word spans.
         for franco_only in (
             "ana 3ayza aroo7 el gam3a",
             "enta 3amel eh?",
             "ana mesh fahma el mawdoo3",
             "momken tes3edny?",
+            "kont gay men el bait lama shoft ahmed",
         ):
             _, empty_spans = mask_source_spans(franco_only, preserve_english_words=True)
             self.assertEqual(empty_spans, [])
+
+    def test_augment_franco_covers_initial_2_drop_qaf_khaa_and_vowel_drop(self):
+        import random
+        from src.spans import augment_franco_for_training
+
+        seen_variants = set()
+        for seed in range(200):
+            rng = random.Random(seed)
+            out = augment_franco_for_training(
+                f"2adema w nazel w 5alas {SPAN_CHAR}",
+                f"قديمة ونازل وخلاص {SPAN_CHAR}",
+                rng,
+                prob=1.0,
+            )
+            self.assertIn(SPAN_CHAR, out)
+            seen_variants.update(out.split())
+        self.assertIn("adema", seen_variants)
+        self.assertIn("qadema", seen_variants)
+        self.assertIn("nazl", seen_variants)
+        self.assertIn("khalas", seen_variants)
 
 
 if __name__ == "__main__":

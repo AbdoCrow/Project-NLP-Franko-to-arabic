@@ -785,7 +785,7 @@ def _vocab_from_counter(counts, min_freq=1, max_size=None, seed_tokens=(), token
 
 
 def build_streaming_vocabs(train_path, char_min_freq=25, word_min_freq=5,
-                           word_max_size=25000, use_spans=False, extra_terms=None):
+                           word_max_size=80000, use_spans=False, extra_terms=None):
     """Stream train.jsonl once to build seeded Franco/Egyptian char vocabs and a capped Franco word vocab."""
     src_chars, tgt_chars, src_words = Counter(), Counter(), Counter()
     with Path(train_path).open("r", encoding="utf-8") as stream:
@@ -1031,7 +1031,7 @@ def fit_streaming(
     word_embedding_dim=64,
     char_min_freq=25,
     word_min_freq=5,
-    word_max_size=25000,
+    word_max_size=80000,
     dropout=0.1,
     seed=42,
     resume=False,
@@ -1177,7 +1177,7 @@ def fit_streaming(
                         continue
                     fr_m, eg_m, _ = mask_paired_spans(fr, eg, extra_terms=passthrough_terms)
                     if augment_arabizi:
-                        fr_m = augment_franco_for_training(fr_m, eg_m, aug_rng, prob=0.15)
+                        fr_m = augment_franco_for_training(fr_m, eg_m, aug_rng, prob=0.20)
                     prepared.append({
                         "ID": row["ID"],
                         "part": row["part"],
@@ -1496,6 +1496,7 @@ def main():
     parser.add_argument("--min-lr", type=float, default=5e-5)
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--num-layers", type=int, default=1)
+    parser.add_argument("--word-max-size", type=int, default=80000)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--use-spans", action="store_true")
     parser.add_argument("--augment-arabizi", action="store_true")
@@ -1539,6 +1540,7 @@ def main():
             min_lr=args.min_lr,
             hidden_dim=args.hidden_dim,
             num_layers=args.num_layers,
+            word_max_size=args.word_max_size,
             dropout=args.dropout,
             use_spans=args.use_spans,
             augment_arabizi=args.augment_arabizi,

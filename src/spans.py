@@ -9,9 +9,9 @@ from pathlib import Path
 from src.lexicons import (
     ENGLISH_BRIDGE_WORDS,
     ENGLISH_LEADING_BRIDGE_WORDS,
-    ENGLISH_WORDS,
     FRANCO_COLLISION_BLOCKLIST,
     FRANCO_HYPHEN_PREFIXES,
+    is_english_word,
 )
 
 # Private-Use sentinel character (1 token, never collides with normal Franco/Arabic text).
@@ -283,7 +283,7 @@ def _collect_candidate_spans(text, preserve_english=False, extra_terms=None,
 
     if preserve_english_words:
         for match in _ALPHA_WORD_RE.finditer(text):
-            if match.group(0).lower() in ENGLISH_WORDS:
+            if is_english_word(match.group(0)):
                 candidates.append((match.start(), match.end()))
 
     # Keep longest match on overlap, then resolve left-to-right.
@@ -415,15 +415,35 @@ def is_clean_training_pair(franco, egyptian):
 
 
 _LOWER_FRANCO_WORD_RE = re.compile(r"^[a-z0-9']+$")
+_CONSONANTS = frozenset("bcdfghjklmnpqrstvwxyz2356789")
+_DROPPABLE_VOWELS = frozenset("aei")
 
 
-def augment_franco_for_training(franco, egyptian, rng, prob=0.15):
+def _drop_one_internal_vowel(token, rng):
+    """Drop a single unstressed internal vowel between consonants (e.g. nazel -> nazl, lazem -> lazm)."""
+    if len(token) < 5:
+        return token
+    positions = [
+        idx for idx in range(1, len(token) - 1)
+        if token[idx] in _DROPPABLE_VOWELS
+        and token[idx - 1] in _CONSONANTS
+        and token[idx + 1] in _CONSONANTS
+    ]
+    if not positions:
+        return token
+    drop_idx = rng.choice(positions)
+    return token[:drop_idx] + token[drop_idx + 1:]
+
+
+def augment_franco_for_training(franco, egyptian, rng, prob=0.20):
     """Apply lightweight, target-conditioned Arabizi spelling augmentation for training only."""
     if rng.random() > prob:
         return franco
 
     has_ghain = "غ" in egyptian
     has_khaa = "خ" in egyptian
+    has_qaf = "ق" in egyptian
+    has_initial_qaf = any(w.startswith("ق") for w in egyptian.split())
     has_alef_qaf = ("أق" in egyptian or "اق" in egyptian or "أع" in egyptian or "اع" in egyptian)
 
     tokens = franco.split(" ")
@@ -447,10 +467,22 @@ def augment_franco_for_training(franco, egyptian, rng, prob=0.15):
                     updated = updated.replace("3'", "8")
                 elif "gh" in updated:
                     updated = updated.replace("gh", "8" if rng.random() < 0.5 else "3'")
-            if has_khaa and "kh" in updated and rng.random() < 0.5:
-                updated = updated.replace("kh", "5")
-            if has_alef_qaf and updated.startswith(("a2", "a3")) and len(updated) >= 4 and rng.random() < 0.5:
+            if has_khaa and rng.random() < 0.45:
+                if "kh" in updated:
+                    updated = updated.replace("kh", "5")
+                elif "5" in updated:
+                    updated = updated.replace("5", "kh")
+            if has_initial_qaf and len(updated) >= 4 and updated.startswith("2") and updated[1] in "aeio" and rng.random() < 0.35:
+                updated = updated[1:]
+            elif has_qaf and rng.random() < 0.3:
+                if "q" in updated:
+                    updated = updated.replace("q", "2")
+                elif "2" in updated:
+                    updated = updated.replace("2", "q", 1)
+            if has_alef_qaf and updated.startswith(("a2", "a3")) and len(updated) >= 4 and rng.random() < 0.4:
                 updated = "2" + updated
+            if len(updated) >= 5 and rng.random() < 0.25:
+                updated = _drop_one_internal_vowel(updated, rng)
             out_tokens.append(updated)
         else:
             out_tokens.append(tok)

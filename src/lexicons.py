@@ -1,25 +1,37 @@
-"""Importable Franco collision blocklists and opt-in English wordlists for demo span protection."""
+"""Importable Franco collision blocklists and wordfreq-backed English lexicon for demo mode.
 
-# High-frequency Egyptian Franco words that collide with English spellings.
-FRANCO_COLLISION_BLOCKLIST = frozenset({
+Training and competition-default inference never query wordfreq; this module's English
+detection is strictly opt-in via --preserve-english-words for interactive demos.
+"""
+
+from functools import lru_cache
+from pathlib import Path
+
+try:
+    import wordfreq as _wordfreq
+except ImportError:  # pragma: no cover - optional interactive demo dependency
+    _wordfreq = None
+
+DEFAULT_CORPUS_BLOCKLIST_PATH = Path(__file__).resolve().parents[1] / "data" / "franco_collision_blocklist.txt"
+
+# Core 2-3 letter and high-risk Egyptian Franco words that collide with English spellings.
+CORE_FRANCO_COLLISION_BLOCKLIST = frozenset({
     "el", "al", "ana", "enta", "enti", "howa", "heya", "ehna", "men", "min",
-    "fe", "fi", "bas", "la", "ma", "ya", "da", "di", "de", "eh", "oh", "ah",
-    "aw", "en", "ben", "law", "kol", "tab", "had", "mat", "can", "kan",
-    "mesh", "msh", "hat", "far", "ram", "ban", "bar", "war", "tar", "dam",
-    "gam", "sal", "mal", "hal", "bal", "dal", "gal", "sin", "bin", "din",
-    "fin", "man", "yom", "nom", "bad", "sad", "mad", "hot", "bet", "her",
-    "sir", "was", "has", "may", "say", "ash", "bat", "fat", "ham", "jar",
-    "lap", "lot", "pad", "pat", "rat", "raw", "rob", "sat", "saw", "shy",
-    "tan", "tap", "tin", "ton", "yam", "get", "set", "let", "met", "pet",
-    "wet", "yet", "not", "pot", "rot", "got", "dot", "but", "cut", "nut",
-    "put", "all", "and", "are", "for", "nor", "our", "out", "off", "own",
-    "use", "way", "day", "pay", "lay", "old", "new", "end", "one", "two",
-    "ten", "six", "see", "now", "how", "who", "why", "you", "she", "his",
-    "big", "eat", "ear", "eye", "fit", "fly", "hit", "ice", "job", "kid",
-    "leg", "lie", "lip", "low", "mix", "oil", "pan", "red", "row", "sea",
-    "sit", "sky", "son", "tax", "tea", "tip", "top", "try", "van", "yes",
-    "zoo", "keda", "kda", "wala", "lama", "ba3d", "abl", "leh", "nafs",
-    "wa2t", "kont", "fel", "bel", "lel", "wel",
+    "fe", "fi", "fa", "mn", "bs", "bas", "la", "ma", "ya", "da", "di", "de",
+    "eh", "oh", "ah", "aw", "en", "ben", "law", "kol", "tab", "had", "mat",
+    "can", "kan", "mesh", "msh", "hat", "far", "ram", "ban", "bar", "war",
+    "tar", "dam", "gam", "sal", "mal", "hal", "bal", "dal", "gal", "sin",
+    "bin", "din", "fin", "man", "yom", "nom", "bad", "sad", "mad", "hot",
+    "bet", "her", "sir", "was", "has", "may", "say", "get", "set", "let",
+    "met", "pet", "wet", "yet", "not", "pot", "rot", "got", "dot", "but",
+    "cut", "nut", "put", "all", "and", "are", "for", "nor", "our", "out",
+    "off", "own", "use", "way", "day", "pay", "lay", "old", "new", "end",
+    "one", "two", "ten", "six", "see", "now", "how", "who", "why", "you",
+    "she", "his", "big", "eat", "ear", "eye", "fit", "fly", "hit", "ice",
+    "job", "kid", "leg", "lie", "lip", "low", "mix", "oil", "pan", "red",
+    "row", "sea", "sit", "sky", "son", "tax", "tea", "tip", "top", "try",
+    "van", "yes", "zoo", "gay", "nos", "bait", "leh", "nafs", "kont", "fel",
+    "bel", "lel", "wel", "keda", "kda", "wala", "lama", "abl", "ba3d", "wa2t",
 })
 
 # Egyptian Franco hyphen prefixes excluded from lowercase/TitleCase kebab-case span matching.
@@ -30,275 +42,72 @@ FRANCO_HYPHEN_PREFIXES = frozenset({
 
 # Unambiguous English function words absorbed immediately before an English span.
 ENGLISH_LEADING_BRIDGE_WORDS = frozenset({
-    "the", "before", "after", "without", "within", "during", "between",
-    "through", "into", "onto", "under", "over", "about", "against", "across",
-    "out",
+    "the", "that", "this", "these", "those", "before", "after", "without",
+    "within", "during", "between", "through", "into", "onto", "under", "over",
+    "about", "against", "across", "out",
 })
 
-# English function/connector words absorbed only when bridging two English spans.
+# English connector words absorbed only when bridging two English spans.
 ENGLISH_BRIDGE_WORDS = ENGLISH_LEADING_BRIDGE_WORDS | frozenset({
     "a", "an", "of", "in", "on", "to", "for", "with", "from", "by", "at",
     "as", "and", "or", "not", "off", "up", "down", "is", "are", "was",
     "were", "be", "been", "being",
 })
 
-# Opt-in CS, ML/NLP, software engineering, and developer terminology (demo mode only).
-ENGLISH_TECH_TERMS = frozenset({
-    # Core CS & software engineering
-    "agent", "agentic", "agents", "api", "app", "apps", "application",
-    "applications", "architecture", "algorithm", "algorithms", "array", "arrays",
-    "async", "attribute",
-    "attributes", "backend", "baseline", "benchmark", "benchmarks", "binary",
-    "boolean", "bottleneck", "bottlenecks", "branch", "branches", "buffer",
-    "bug", "bugs", "build", "builds", "cache", "caching", "callback",
-    "checkpoint", "checkpoints", "class", "classes", "cli", "client",
-    "clients", "cloud", "cluster", "code", "codebase", "column", "columns",
-    "command", "commands", "commit", "commits", "compiler", "component",
-    "components", "computation", "computer", "config", "configuration",
-    "conflict", "conflicts", "constant", "container", "containers",
-    "context", "conversion", "cpu", "cpus", "css", "csv", "cuda",
-    "dashboard", "data", "database", "databases", "dataset", "datasets",
-    "debug", "debugger", "debugging", "decode", "decoder", "decoding",
-    "dependency", "dependencies", "deploy", "deployed", "deployment",
-    "devops", "dict", "directory", "dns", "docker", "docs", "documentation",
-    "domain", "ec2", "edge", "encode", "encoder", "encoding", "endpoint",
-    "endpoints", "engine", "environment", "error", "errors", "eval",
-    "evaluation", "event", "events", "excel", "exception", "exceptions",
-    "execution", "experiment", "experiments", "export", "fastapi", "feature",
-    "features", "fetch", "field", "fields", "file", "files", "filename",
-    "filter", "filtering", "filters", "fix", "fixed", "flag", "flags",
-    "flask", "float", "folder", "format", "framework", "frameworks",
-    "frontend", "fullstack", "function", "functions", "git", "github",
-    "gitlab", "gpu", "gpus", "graph", "graphql", "grid", "gru", "gui",
-    "handler", "hash", "header", "headers", "heap", "host", "hostname",
-    "html", "http", "https", "import", "index", "indexes", "indices",
-    "inference", "input", "inputs", "install", "instance", "integer",
-    "integrate", "integration", "interface", "interfaces", "internet",
-    "interval", "java", "javascript", "json", "jwt", "keras", "kernel",
-    "key", "keys", "kubernetes", "lambda", "langchain", "langgraph", "laptop",
-    "latency", "layer", "layers", "library", "libraries", "linux", "list",
-    "lists", "llm", "llms", "load",
-    "loader", "loading", "local", "localhost", "lock", "log", "logging",
-    "logs", "lookup", "loop", "loops", "lstm", "mapping", "match", "matched",
-    "matching", "matrix", "memory", "merge", "merging", "message",
-    "messages", "metadata", "method", "methods", "metric", "metrics",
-    "microservice", "mismatch", "mobile", "mock", "modal", "mode", "model",
-    "modeling", "models", "module", "modules", "mongodb", "monitor",
-    "monitoring", "network", "networking", "nextjs", "nlp", "node", "nodejs",
-    "noise", "npm", "null", "numpy", "oauth", "object", "objects", "offset",
-    "online", "offline", "onnx", "openai", "optimizer", "output", "outputs",
-    "package", "packages", "padding", "page", "pandas", "panel", "param",
-    "parameter", "parameters", "params", "parse", "parser", "parsing",
-    "patch", "path", "paths", "pattern", "patterns", "payload", "pdf",
-    "performance", "pip", "pipeline", "pipelines", "plugin", "plugins",
-    "pointer", "poll", "polling", "port", "ports", "post", "postgres",
-    "postgresql", "predict", "prediction", "predictions", "prefix",
-    "prefixes", "preprocess", "preprocessing", "process", "processing",
-    "production", "profile", "project", "projects", "prompt", "prompts",
-    "property", "protocol", "pull", "push", "pytest", "python", "pytorch",
-    "queries", "query", "queue", "rag", "react", "redis", "refactor",
-    "refactoring", "reference", "references", "regex", "register", "release",
-    "reload", "remote", "render", "repo", "repository", "request",
-    "requests", "reset", "resolve", "response", "responses", "rest",
-    "restart", "result", "results", "retrieval", "retrieve", "retriever",
-    "retry", "return", "review", "rewrite", "rewriting", "rnn", "route",
-    "router", "routing", "rows", "run", "running", "runtime", "sandbox",
-    "scale", "scaling", "scheduler", "schema", "scipy", "score", "scores",
-    "scoring", "script", "scripts", "sdk", "search", "security", "seed",
-    "segment", "sequence", "sequences", "server", "servers", "service",
-    "services", "session", "setting", "settings", "setup", "shard", "shell",
-    "sidebar", "signal", "sklearn", "slice", "slices", "snapshot", "socket",
-    "software", "sort", "sorting", "source", "span", "spans", "split",
-    "splits", "sql", "sqlite", "ssh", "ssl", "stack", "stage", "state",
-    "states", "static", "status", "step", "steps", "storage", "stream",
-    "streaming", "string", "strings", "struct", "style", "submit",
-    "submitting", "suffix", "suffixes", "summary", "sync", "syntax",
-    "system", "systems", "table", "tables", "tag", "tags", "target",
-    "targets", "task", "tasks", "tech", "technical", "template", "tensor",
-    "tensorflow", "tensors", "term", "terminal", "terms", "terraform",
-    "test", "testing", "tests", "text", "thread", "threshold", "throughput",
-    "timeout", "timestamp", "tls", "token", "tokenization", "tokenizer",
-    "tokens", "tool", "tools", "trace", "track", "tracker", "tracking",
-    "train", "trained", "training", "transcription", "transfer",
-    "transformer", "transformers", "translation", "tree", "trigger",
-    "truncate", "truncation", "tuple", "type", "types", "typescript",
-    "unittest", "update", "updates", "upgrade", "upload", "uri", "url",
-    "urls", "user", "users", "util", "utils", "validate", "validation",
-    "value", "values", "variable", "variables", "vector", "vectors", "venv",
-    "verify", "version", "versions", "view", "virtual", "vocab",
-    "vocabulary", "vpc", "vue", "warning", "warnings", "watch", "webhook",
-    "weight", "weights", "window", "windows", "worker", "workflow",
-    "wrapper", "write", "xml", "yaml", "zip",
-    # ML / CV / Linguistics terms common in student projects
-    "accuracy", "activation", "attention", "augmentation", "backprop",
-    "batch", "beam", "bidirectional", "calibration", "character", "chars",
-    "chunk", "chunks", "classification", "classifier", "clustering",
-    "confidence", "convergence", "corpus", "cosine", "decoder", "detection",
-    "detections", "dialect", "dropout", "embedding", "embeddings", "epoch",
-    "epochs", "f1", "finetune", "finetuning", "gradient", "gradients",
-    "greedy", "hidden", "hyperparameter", "hyperparameters", "kalman",
-    "hungarian", "label", "labels", "learning", "lexical", "lexicon",
-    "logit", "logits", "loss", "morphology", "negation", "neural",
-    "normalization", "normalize", "observation", "observations", "oov",
-    "overfitting", "perplexity", "precision", "pronoun", "pronouns",
-    "quantization", "rate", "recall", "recurrent", "regression",
-    "regularization", "reranker", "sampling", "seq2seq", "softmax",
-    "spelling", "spellings", "subword", "supervised", "switching", "tense",
-    "unsupervised", "variation", "variations", "vowel", "vowels", "word",
-    "words",
+# Unambiguous 2-3 letter lowercase tech terms (below the 4-char wordfreq auto-threshold).
+ENGLISH_SHORT_TECH_TERMS = frozenset({
+    "api", "app", "bug", "cli", "cpu", "css", "csv", "dns", "ec2", "git",
+    "gpu", "gui", "jwt", "llm", "log", "nlp", "npm", "orm", "pdf", "pip",
+    "rag", "rnn", "gru", "run", "sdk", "sql", "ssh", "ssl", "tls", "url",
+    "uri", "vpc", "xml", "zip",
 })
 
-# Unambiguous 4+ letter English general words frequently code-switched in Franco.
-ENGLISH_GENERAL_TERMS = frozenset({
-    "accuracy", "action", "actions", "active", "actual", "actually",
-    "advanced", "alarm", "alert", "almost", "already", "always", "analysis",
-    "angle", "angles", "another", "answer", "anybody", "anymore", "anyone",
-    "anything", "anyway", "anywhere", "approach", "around", "article",
-    "assignment", "assistant", "audio", "audit", "automatic", "available",
-    "average", "avoid", "backup", "basic", "basically", "because", "become",
-    "behind", "below", "better", "beyond", "block", "body", "book", "both",
-    "break", "brief", "broken", "button", "call", "calls", "camera",
-    "cameras", "cancel", "card", "careful", "case", "cases", "cause",
-    "center", "certain", "challenge", "change", "changed", "changes",
-    "changing", "channel", "check", "checked", "checking", "choice",
-    "choose", "clean", "clear", "click", "close", "closed", "collect",
-    "color", "combine", "comment", "comments", "common", "compare",
-    "comparing", "comparison", "complete", "completed", "complex", "concept",
-    "condition", "confirm", "connect", "connected", "connection", "consider",
-    "consistent", "contact", "content", "continue", "control", "conversation",
-    "conversations", "copy", "core", "correct", "cost", "count", "course",
-    "cover", "create", "created", "creating", "critical", "current",
-    "currently", "custom", "customer", "cycle", "daily", "date", "deadline",
-    "deadlines", "deal", "decide", "decision", "default", "define", "delay",
-    "delete", "delivery", "demo", "depend", "depends", "describe", "design",
-    "detail", "detailed", "details", "detect", "detected", "develop",
-    "developer", "development", "device", "dialog", "difference",
-    "different", "difficult", "direct", "directly", "dirty", "disable",
-    "disabled", "discuss", "discussion", "display", "distance", "document",
-    "documents", "done", "double", "download", "draft", "drop", "dropped",
-    "duplicate", "duration", "each", "early", "easier", "easily", "easy",
-    "edit", "editing", "effect", "effective", "efficient", "effort", "either",
-    "element", "elements", "email", "empty", "enable", "enabled", "english",
-    "enough", "ensure", "enter", "entire", "entry", "equal", "especially",
-    "essential", "estimate", "evaluate", "even", "every", "everybody",
-    "everyone", "everything", "exact", "exactly", "exam", "example",
-    "examples", "except", "existing", "expect", "expected", "experience",
-    "explain", "explanation", "explore", "extra", "fail", "failed", "failing",
-    "failure", "fair", "false", "fast", "faster", "feedback", "final",
-    "finally", "find", "finish", "finished", "first", "flag", "flexible",
-    "flow", "focus", "follow", "following", "footer", "force", "form",
-    "forward", "found", "free", "frequent", "fresh", "front", "full", "fully",
-    "future", "game", "general", "generally", "generate", "generated",
-    "generation", "give", "global", "goal", "good", "grade", "graduation",
-    "great", "group", "groups", "growth", "guide", "half", "handle",
-    "handling", "happen", "happened", "happening", "hard", "harder", "head",
-    "health", "heart", "heavy", "help", "helpful", "here", "high", "higher",
-    "highlight", "history", "hold", "home", "hope", "hour", "hours", "huge",
-    "human", "idea", "ideal", "ideas", "identify", "ignore", "image",
-    "images", "immediate", "immediately", "impact", "implement",
-    "implementation", "important", "improve", "improved", "improvement",
-    "include", "included", "including", "increase", "increasing", "indeed",
-    "independent", "individual", "info", "information", "initial", "inside",
-    "inspect", "instead", "instruction", "instructions", "interactive",
-    "interest", "interesting", "internal", "interview", "introduce",
-    "invalid", "invite", "involve", "issue", "issues", "item", "items",
-    "join", "just", "keep", "keeping", "kind", "know", "knowledge", "known",
-    "language", "languages", "large", "larger", "last", "late", "later",
-    "latest", "launch", "lead", "learn", "least", "leave", "left", "length",
-    "less", "lesson", "letter", "letters", "level", "levels", "life", "light",
-    "lighting", "like", "likely", "limit", "limited", "limits", "line",
-    "lines", "link", "links", "listen", "little", "live", "location", "long",
-    "longer", "look", "looking", "lose", "lost", "lower", "main", "mainly",
-    "maintain", "major", "make", "making", "manage", "management", "manager",
-    "manual", "manually", "many", "mark", "market", "material", "matter",
-    "maximum", "mean", "meaning", "means", "measure", "median", "meet",
-    "meeting", "meetings", "member", "members", "mention", "menu", "middle",
-    "might", "mind", "minimal", "minimum", "minor", "minute", "minutes",
-    "miss", "missed", "missing", "mistake", "mistakes", "modern", "modify",
-    "moment", "money", "month", "months", "more", "morning", "most", "mostly",
-    "move", "moving", "much", "multi", "multiple", "must", "name", "names",
-    "native", "natural", "near", "nearly", "necessary", "need", "needed",
-    "needs", "negative", "neither", "never", "next", "nice", "night", "none",
-    "normal", "normally", "note", "notes", "nothing", "notice", "number",
-    "numbers", "obvious", "obviously", "occur", "offer", "office", "official",
-    "often", "okay", "once", "only", "open", "opening", "operation",
-    "operations", "opinion", "opportunity", "opposite", "option", "optional",
-    "options", "order", "original", "other", "others", "otherwise", "outside",
-    "overall", "override", "owner", "pack", "pair", "pairs", "paper",
-    "paragraph", "parallel", "parent", "part", "partial", "particular",
-    "parts", "pass", "passed", "passing", "past", "pause", "pending",
-    "people", "percent", "percentage", "perfect", "perform", "period",
-    "permission", "person", "personal", "phase", "phone", "photo", "phrase",
-    "phrases", "pick", "picture", "piece", "place", "plan", "planning",
-    "platform", "play", "please", "plus", "point", "points", "policy",
-    "popular", "position", "positive", "possible", "possibly", "potential",
-    "power", "powerful", "practical", "practice", "prefer", "prepare",
-    "present", "presentation", "preserve", "press", "pretty", "prevent",
-    "previous", "previously", "price", "primary", "print", "priority",
-    "private", "probably", "problem", "problems", "procedure", "product",
-    "progress", "promise", "proper", "properly", "proposal", "protect",
-    "protected", "protection", "prove", "provide", "public", "publish",
-    "pure", "purpose", "push", "quality", "question", "questions", "quick",
-    "quickly", "quiet", "quite", "random", "range", "rank", "ranking",
-    "rapid", "rare", "rarely", "ratio", "reach", "read", "readable",
-    "reading", "ready", "real", "reality", "realize", "really", "reason",
-    "reasons", "rebuild", "recall", "receive", "recent", "recently",
-    "recommend", "recommended", "record", "records", "recover", "recovery",
-    "reduce", "reduction", "refer", "refresh", "region", "regular", "reject",
-    "related", "relation", "relative", "relevant", "reliable", "remain",
-    "remaining", "remember", "remind", "remove", "removed", "rename",
-    "repeat", "repeated", "replace", "replaced", "reply", "report", "reports",
-    "represent", "representation", "require", "required", "requirement",
-    "requirements", "research", "reserve", "resource", "resources", "respect",
-    "respond", "rest", "restore", "resume", "retain", "reuse", "reverse",
-    "right", "risk", "role", "room", "root", "rough", "round", "rule",
-    "rules", "safe", "safety", "same", "sample", "samples", "save", "saved",
-    "saving", "saying", "scenario", "schedule", "school", "scope", "screen",
-    "screenshot", "second", "secondary", "secret", "section", "secure",
-    "seem", "seems", "seen", "select", "selected", "selection", "self",
-    "send", "sending", "sense", "sent", "sentence", "sentences", "separate",
-    "serious", "serve", "several", "severe", "share", "shared", "sheet",
-    "shift", "short", "shorter", "should", "show", "showing", "shown", "side",
-    "sign", "significant", "similar", "simple", "simply", "since", "single",
-    "site", "situation", "size", "sizes", "skill", "skip", "skipped", "sleep",
-    "slide", "slides", "slight", "slightly", "slow", "slower", "small",
-    "smaller", "smart", "smooth", "social", "solid", "solution", "solutions",
-    "solve", "some", "somebody", "somehow", "someone", "something",
-    "sometimes", "somewhere", "soon", "sorry", "sound", "space", "spaces",
-    "speak", "special", "specific", "specifically", "speed", "spend", "spent",
-    "stable", "staff", "stand", "standard", "start", "started", "starting",
-    "statement", "stay", "still", "stop", "stopped", "store", "story",
-    "straight", "strategy", "strict", "strictly", "strip", "strong",
-    "stronger", "structure", "structured", "student", "students", "study",
-    "stuff", "subject", "success", "successful", "such", "sudden", "suddenly",
-    "suggest", "suggestion", "suitable", "super", "supervisor", "support",
-    "supported", "suppose", "sure", "surface", "switch", "symbol", "symbols",
-    "take", "taken", "taking", "talk", "talking", "team", "tell", "telling",
-    "temporary", "tend", "thank", "thanks", "that", "their", "them", "then",
-    "theory", "there", "therefore", "these", "they", "thing", "things",
-    "think", "thinking", "third", "this", "those", "though", "thought",
-    "thousand", "three", "thus", "tight", "time", "timeline", "times", "tiny",
-    "title", "today", "together", "tomorrow", "tone", "topic", "total",
-    "touch", "toward", "towards", "trade", "traffic", "transform", "treat",
-    "trend", "trial", "trick", "tricky", "trim", "trip", "trouble", "true",
-    "truly", "trust", "truth", "trying", "turn", "twice", "typical",
-    "typically", "unable", "understand", "understanding", "undo",
-    "unexpected", "unfortunately", "uniform", "unique", "unit", "units",
-    "universal", "unknown", "unless", "unlikely", "unlimited", "unlock",
-    "unnecessary", "until", "unusual", "updated", "updating", "upon", "upper",
-    "urgent", "usable", "usage", "used", "useful", "useless", "using",
-    "usual", "usually", "utility", "valid", "variety", "various", "vast",
-    "very", "video", "videos", "visit", "visual", "voice", "volume", "wait",
-    "waiting", "walk", "want", "wanted", "wants", "warm", "warn", "waste",
-    "watching", "weak", "week", "weekend", "weeks", "weird", "welcome",
-    "well", "went", "what", "whatever", "when", "whenever", "where",
-    "whereas", "wherever", "whether", "which", "while", "white", "whole",
-    "whom", "whose", "wide", "widely", "wider", "width", "will", "willing",
-    "wish", "wording", "work", "worked", "working", "works", "workspace",
-    "world", "worry", "worse", "worst", "worth", "would", "wrap", "writing",
-    "written", "wrong", "year", "years", "yesterday", "young", "your",
-    "yourself", "zero",
+# Tech/product terms kept in English in demo mode even when frequent in Arabic Wikipedia.
+ENGLISH_TECH_OVERRIDES = frozenset({
+    "python", "docker", "java", "linux", "windows", "github", "gitlab",
+    "excel", "google", "whatsapp", "facebook", "youtube", "android",
+    "iphone", "macos", "javascript", "typescript", "pytorch", "tensorflow",
+    "keras", "numpy", "pandas", "scipy", "sklearn", "kubernetes", "postgres",
+    "postgresql", "mongodb", "redis", "react", "angular", "nextjs", "fastapi",
+    "django", "flask", "openai", "langchain", "langgraph", "server", "mobile",
+    "laptop", "internet", "computer", "email", "online", "offline", "chatbot",
+    "cuda", "html", "http", "https", "json", "yaml", "bash", "shell",
+    "chrome", "firefox", "ubuntu", "debian", "azure", "cloud", "cache",
+    "retriever", "pixel", "pixels", "byte", "bytes", "tensor", "vector",
+    "matrix", "router", "socket", "plugin", "widget", "cursor", "kernel",
+    "compiler", "debugger", "webhook", "endpoint", "payload", "schema",
+    "regex", "rollback", "hardcoded", "rulebook",
 })
 
-# Combined collision-safe English wordlist for opt-in demo mode (--preserve-english-words).
-ENGLISH_WORDS = (ENGLISH_TECH_TERMS | ENGLISH_GENERAL_TERMS) - FRANCO_COLLISION_BLOCKLIST
+
+def load_corpus_franco_blocklist(path=DEFAULT_CORPUS_BLOCKLIST_PATH):
+    """Load corpus-mined 4+ letter Franco collision words from disk if present."""
+    path = Path(path)
+    if not path.exists():
+        return frozenset()
+    words = set()
+    with path.open("r", encoding="utf-8-sig") as stream:
+        for line in stream:
+            word = line.split("#", 1)[0].strip().lower()
+            if word and word not in ENGLISH_TECH_OVERRIDES:
+                words.add(word)
+    return frozenset(words)
+
+
+# Combined importable Franco collision blocklist (core 2-3 letter traps + corpus-mined 4+ letter words).
+FRANCO_COLLISION_BLOCKLIST = CORE_FRANCO_COLLISION_BLOCKLIST | load_corpus_franco_blocklist()
+
+
+@lru_cache(maxsize=65536)
+def is_english_word(word, min_zipf=1.7):
+    """Return True if word is a collision-safe English word for interactive demo preservation."""
+    if not word or not word.isascii():
+        return False
+    lower = word.lower()
+    if lower in ENGLISH_SHORT_TECH_TERMS or lower in ENGLISH_TECH_OVERRIDES:
+        return True
+    if len(lower) < 4 or lower in FRANCO_COLLISION_BLOCKLIST:
+        return False
+    if _wordfreq is None:
+        return False
+    return _wordfreq.zipf_frequency(lower, "en") >= min_zipf

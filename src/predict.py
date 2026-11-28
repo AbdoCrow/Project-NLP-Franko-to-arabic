@@ -11,12 +11,34 @@ from torch.nn.utils.rnn import pad_sequence
 from src.evaluate import evaluate_predictions
 from src.models.rnn import Seq2Seq
 from src.preprocessing import normalize_text
+from src.spans import SPAN_CHAR, mask_source_spans, restore_spans
 from src.tokenization import PAD_ID, decode_ids, encode_text, get_tokenizer, invert_vocab
 from src.train import align_char_word_ids
 
 
-def split_into_chunks(line, max_chars=220):
-    """Split long paragraphs on sentence boundaries (or word boundaries) to match training lengths."""
+def _split_long_span(text, sep_pattern, max_chars):
+    parts = [p for p in re.split(sep_pattern, text) if p]
+    grouped, current = [], ""
+    for part in parts:
+        if len(part) > max_chars:
+            if current:
+                grouped.append(current)
+                current = ""
+            grouped.append(part)
+        elif not current:
+            current = part
+        elif len(current) + 1 + len(part) <= max_chars:
+            current = f"{current} {part}"
+        else:
+            grouped.append(current)
+            current = part
+    if current:
+        grouped.append(current)
+    return grouped
+
+
+def split_into_chunks(line, max_chars=180):
+    """Split long paragraphs on sentence, clause, then word boundaries to match training lengths."""
     line = normalize_text(line)
     if not line:
         return []
@@ -24,17 +46,16 @@ def split_into_chunks(line, max_chars=220):
         return [line]
 
     chunks = []
-    current = ""
-    for sentence in re.split(r"(?<=[.!?؟])\s+", line):
-        if not sentence:
+    for sent_group in _split_long_span(line, r"(?<=[.!?؟])\s+", max_chars):
+        if len(sent_group) <= max_chars:
+            chunks.append(sent_group)
             continue
-        if len(sentence) > max_chars:
-            if current:
-                chunks.append(current)
-                current = ""
-            # Fall back to word boundaries if a single sentence exceeds max_chars.
+        for clause_group in _split_long_span(sent_group, r"(?<=[,،;؛])\s+", max_chars):
+            if len(clause_group) <= max_chars:
+                chunks.append(clause_group)
+                continue
             span = ""
-            for word in sentence.split():
+            for word in clause_group.split():
                 if len(word) > max_chars:
                     if span:
                         chunks.append(span)
@@ -50,16 +71,6 @@ def split_into_chunks(line, max_chars=220):
                     span = word
             if span:
                 chunks.append(span)
-        elif not current:
-            current = sentence
-        elif len(current) + 1 + len(sentence) <= max_chars:
-            current = f"{current} {sentence}"
-        else:
-            chunks.append(current)
-            current = sentence
-
-    if current:
-        chunks.append(current)
     return chunks
 
 
@@ -92,84 +103,225 @@ def _encode_chunk_tensors(chunks, src_vocab, tokenizer, tokenizer_name, src_word
     return source_ids, lengths, source_word_ids
 
 
-def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
-                 src_word_vocab=None, max_steps=None, chunk_chars=220):
-    """Transliterate a single- or multi-line Franco string using Franco input only."""
-    raw_lines = text.replace(r"\n", "\n").splitlines()
-    line_chunks = [split_into_chunks(line, max_chars=chunk_chars) for line in raw_lines]
-    line_chunks = [chunks for chunks in line_chunks if chunks]
-    if not line_chunks:
-        raise ValueError("Enter non-empty Franco text")
+def _is_early_eos(masked_chunk, raw_decoded, hit_cap, min_chars=20, min_ratio=0.45):
+    """Detect chunks that emit <eos> abnormally early relative to non-span source length."""
+    if hit_cap:
+        return False
+    src_len = len(masked_chunk.replace(SPAN_CHAR, "").strip())
+    if src_len == 0:
+        return False
+    dec_len = len(raw_decoded.replace(SPAN_CHAR, "").strip())
+    if dec_len == 0:
+        return True
+    return src_len >= min_chars and (dec_len / src_len) < min_ratio
 
-    tokenizer = get_tokenizer(tokenizer_name)
+
+def _decode_chunk_output(token_ids, masked_chunk, spans, itos, join_with, use_spans, hit_cap):
+    raw_decoded = decode_ids(token_ids, itos, join_with=join_with)
+    early_eos = _is_early_eos(masked_chunk, raw_decoded, hit_cap)
+    if use_spans:
+        restored, exact_count = restore_spans(raw_decoded, spans)
+        span_mismatch = not exact_count
+    else:
+        restored, span_mismatch = raw_decoded, False
+    raw_len = len(raw_decoded.replace(SPAN_CHAR, "").strip())
+    return restored, early_eos, span_mismatch, raw_len
+
+
+def _chunk_failure_rank(hit_cap, early_eos, span_mismatch, raw_len):
+    errors = int(hit_cap) + int(early_eos) + int(span_mismatch)
+    return (errors, int(hit_cap), int(early_eos), -raw_len)
+
+
+def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer,
+                     tokenizer_name, src_word_vocab, max_steps, beam_size,
+                     length_penalty, no_repeat_ngram_size, use_spans):
     join_with = "" if tokenizer_name == "char" else " "
     itos = invert_vocab(tgt_vocab)
     device = next(model.parameters()).device
 
-    flat_chunks = [chunk for chunks in line_chunks for chunk in chunks]
     source_ids, lengths, source_word_ids = _encode_chunk_tensors(
-        flat_chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab
+        chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab
     )
     source_ids = source_ids.to(device)
     if source_word_ids is not None:
         source_word_ids = source_word_ids.to(device)
 
     generated, capped = model.generate(
-        source_ids, lengths, source_word_ids=source_word_ids, max_steps=max_steps
+        source_ids,
+        lengths,
+        source_word_ids=source_word_ids,
+        max_steps=max_steps,
+        beam_size=beam_size,
+        length_penalty=length_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
     )
-    decoded_chunks = [
-        decode_ids(seq, itos, join_with=join_with)
-        for seq in generated.cpu().tolist()
+
+    decoded_chunks = []
+    hit_flags = [bool(flag) for flag in capped.cpu().tolist()]
+    early_eos_flags = []
+    span_mismatch_flags = []
+    raw_lens = []
+    for seq, chunk, sp, is_capped in zip(generated.cpu().tolist(), chunks, chunk_spans, hit_flags):
+        text, early_eos, span_mismatch, raw_len = _decode_chunk_output(
+            seq, chunk, sp, itos, join_with, use_spans, is_capped
+        )
+        decoded_chunks.append(text)
+        early_eos_flags.append(early_eos)
+        span_mismatch_flags.append(span_mismatch)
+        raw_lens.append(raw_len)
+
+    # Retry only chunks where beam search hit early-EOS or dropped/duplicated a span.
+    retry_indices = [
+        idx for idx in range(len(chunks))
+        if early_eos_flags[idx] or span_mismatch_flags[idx]
     ]
-    hit_flags = capped.cpu().tolist()
+    if beam_size > 1 and retry_indices:
+        fb_chunks = [chunks[idx] for idx in retry_indices]
+        fb_src, fb_len, fb_word = _encode_chunk_tensors(
+            fb_chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab
+        )
+        fb_src = fb_src.to(device)
+        if fb_word is not None:
+            fb_word = fb_word.to(device)
+        fb_gen, fb_cap = model.generate(
+            fb_src,
+            fb_len,
+            source_word_ids=fb_word,
+            max_steps=max_steps,
+            beam_size=1,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+        )
+        for idx, seq, is_capped in zip(retry_indices, fb_gen.cpu().tolist(), fb_cap.cpu().tolist()):
+            fb_cap_flag = bool(is_capped)
+            fb_text, fb_eos, fb_span, fb_raw_len = _decode_chunk_output(
+                seq, chunks[idx], chunk_spans[idx], itos, join_with, use_spans, fb_cap_flag
+            )
+            orig_rank = _chunk_failure_rank(
+                hit_flags[idx], early_eos_flags[idx], span_mismatch_flags[idx], raw_lens[idx]
+            )
+            fb_rank = _chunk_failure_rank(fb_cap_flag, fb_eos, fb_span, fb_raw_len)
+            if fb_rank < orig_rank:
+                decoded_chunks[idx] = fb_text
+                hit_flags[idx] = fb_cap_flag
+                early_eos_flags[idx] = fb_eos
+                span_mismatch_flags[idx] = fb_span
+                raw_lens[idx] = fb_raw_len
+
+    return decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags
+
+
+def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
+                 src_word_vocab=None, max_steps=None, chunk_chars=180,
+                 use_spans=False, preserve_english=False, extra_terms=None,
+                 beam_size=1, length_penalty=0.8, no_repeat_ngram_size=18):
+    """Transliterate a single- or multi-line Franco string using Franco input only."""
+    raw_lines = [normalize_text(line) for line in text.replace(r"\n", "\n").splitlines()]
+    raw_lines = [line for line in raw_lines if line]
+    if not raw_lines:
+        raise ValueError("Enter non-empty Franco text")
+
+    line_chunk_specs = []
+    for line in raw_lines:
+        if use_spans:
+            masked_line, line_spans = mask_source_spans(
+                line, preserve_english=preserve_english, extra_terms=extra_terms
+            )
+        else:
+            masked_line, line_spans = line, []
+
+        chunks = split_into_chunks(masked_line, max_chars=chunk_chars)
+        chunk_spans = []
+        span_offset = 0
+        for chunk in chunks:
+            n_spans = chunk.count(SPAN_CHAR) if use_spans else 0
+            chunk_spans.append(line_spans[span_offset:span_offset + n_spans])
+            span_offset += n_spans
+        line_chunk_specs.append((chunks, chunk_spans))
+
+    tokenizer = get_tokenizer(tokenizer_name)
+    flat_chunks = [c for chunks, _ in line_chunk_specs for c in chunks]
+    flat_spans = [sp for _, spans_list in line_chunk_specs for sp in spans_list]
+    decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags = _generate_chunks(
+        flat_chunks,
+        flat_spans,
+        model,
+        src_vocab,
+        tgt_vocab,
+        tokenizer,
+        tokenizer_name,
+        src_word_vocab,
+        max_steps=max_steps,
+        beam_size=beam_size,
+        length_penalty=length_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+        use_spans=use_spans,
+    )
 
     lines_out = []
     offset = 0
-    for chunks in line_chunks:
+    for chunks, _ in line_chunk_specs:
         count = len(chunks)
         lines_out.append(" ".join(decoded_chunks[offset:offset + count]))
         offset += count
 
-    return {"text": "\n".join(lines_out), "hit_decode_limit": any(hit_flags)}
+    return {
+        "text": "\n".join(lines_out),
+        "hit_decode_limit": any(hit_flags),
+        "early_eos_detected": any(early_eos_flags),
+        "span_mismatch": any(span_mismatch_flags),
+    }
 
 
 def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
-                  src_word_vocab=None, max_steps=None, batch_size=64, chunk_chars=220):
+                  src_word_vocab=None, max_steps=None, batch_size=64, chunk_chars=180,
+                  use_spans=False, preserve_english=False, extra_terms=None,
+                  beam_size=1, length_penalty=0.8, no_repeat_ngram_size=18):
     """Transliterate a list of Franco strings efficiently."""
     if not texts:
         return []
-    if any("\n" in t or r"\n" in t or len(normalize_text(t)) > chunk_chars for t in texts):
+    if use_spans or any("\n" in t or r"\n" in t or len(normalize_text(t)) > chunk_chars for t in texts):
         return [
             predict_text(
                 t, model, src_vocab, tgt_vocab, tokenizer_name,
                 src_word_vocab=src_word_vocab, max_steps=max_steps, chunk_chars=chunk_chars,
+                use_spans=use_spans, preserve_english=preserve_english, extra_terms=extra_terms,
+                beam_size=beam_size, length_penalty=length_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
             )
             for t in texts
         ]
 
     tokenizer = get_tokenizer(tokenizer_name)
-    join_with = "" if tokenizer_name == "char" else " "
-    itos = invert_vocab(tgt_vocab)
-    device = next(model.parameters()).device
-
     results = []
     for start in range(0, len(texts), batch_size):
         cleaned = [normalize_text(t) for t in texts[start:start + batch_size]]
         if any(not t for t in cleaned):
             raise ValueError("All inputs to predict_batch must be non-empty")
-        source_ids, lengths, source_word_ids = _encode_chunk_tensors(
-            cleaned, src_vocab, tokenizer, tokenizer_name, src_word_vocab
+        empty_spans = [[] for _ in cleaned]
+        decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags = _generate_chunks(
+            cleaned,
+            empty_spans,
+            model,
+            src_vocab,
+            tgt_vocab,
+            tokenizer,
+            tokenizer_name,
+            src_word_vocab,
+            max_steps=max_steps,
+            beam_size=beam_size,
+            length_penalty=length_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            use_spans=False,
         )
-        source_ids = source_ids.to(device)
-        if source_word_ids is not None:
-            source_word_ids = source_word_ids.to(device)
-        generated, capped = model.generate(
-            source_ids, lengths, source_word_ids=source_word_ids, max_steps=max_steps
-        )
-        for token_ids, is_capped in zip(generated.cpu().tolist(), capped.cpu().tolist()):
+        for text, is_capped, early_eos, span_mismatch in zip(
+            decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags
+        ):
             results.append({
-                "text": decode_ids(token_ids, itos, join_with=join_with),
-                "hit_decode_limit": bool(is_capped),
+                "text": text,
+                "hit_decode_limit": is_capped,
+                "early_eos_detected": early_eos,
+                "span_mismatch": span_mismatch,
             })
     return results
 
@@ -200,21 +352,39 @@ def main():
     parser.add_argument("--text", type=str, help="Single Franco sentence to transliterate")
     parser.add_argument("--csv", type=Path, help="CSV file with ID, Franco (and optional Egyptian) columns")
     parser.add_argument("--output", type=Path, help="Optional CSV path to write or append predictions")
-    parser.add_argument("--chunk-chars", type=int, default=220)
+    parser.add_argument("--chunk-chars", type=int, default=180)
+    parser.add_argument("--beam-size", type=int, default=4)
+    parser.add_argument("--length-penalty", type=float, default=0.8)
+    parser.add_argument("--no-repeat-ngram", type=int, default=18)
+    parser.add_argument("--preserve-english", action="store_true",
+                        help="Also protect ALL-CAPS acronyms and CamelCase tech terms as spans")
+    parser.add_argument("--keep-terms", type=str, default=None,
+                        help="Optional comma-separated terms to keep exact (e.g. 'Java,Python,Docker')")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
     model, src_vocab, tgt_vocab, tok_name, saved = load_model(args.checkpoint, args.device)
     src_word_vocab = saved.get("src_word_vocab")
+    use_spans = saved.get("use_spans", False)
+    extra_terms = [t.strip() for t in args.keep_terms.split(",")] if args.keep_terms else None
 
     if args.text is not None:
         result = predict_text(
             args.text, model, src_vocab, tgt_vocab, tok_name,
             src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
+            use_spans=use_spans, preserve_english=args.preserve_english,
+            extra_terms=extra_terms, beam_size=args.beam_size,
+            length_penalty=args.length_penalty,
+            no_repeat_ngram_size=args.no_repeat_ngram,
         )
         print("Franco :", args.text)
         print("Arabic :", result["text"])
         print("Hit cap:", result["hit_decode_limit"])
+        if result["early_eos_detected"] or result["span_mismatch"]:
+            print(
+                f"Warning: early_eos={result['early_eos_detected']}, "
+                f"span_mismatch={result['span_mismatch']}"
+            )
         if args.output is not None:
             append_prediction_csv(
                 args.output, args.text, result["text"], result["hit_decode_limit"], args.checkpoint
@@ -228,9 +398,16 @@ def main():
         preds = predict_batch(
             [row["Franco"] for row in rows], model, src_vocab, tgt_vocab, tok_name,
             src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
+            use_spans=use_spans, preserve_english=args.preserve_english,
+            extra_terms=extra_terms, beam_size=args.beam_size,
+            length_penalty=args.length_penalty,
+            no_repeat_ngram_size=args.no_repeat_ngram,
         )
         for row, pred in zip(rows, preds):
-            print(f"=== ID {row.get('ID', '?')} (hit_limit={pred['hit_decode_limit']}) ===")
+            print(
+                f"=== ID {row.get('ID', '?')} (hit_limit={pred['hit_decode_limit']}, "
+                f"early_eos={pred['early_eos_detected']}, span_mismatch={pred['span_mismatch']}) ==="
+            )
             print("Predicted Egyptian:\n", pred["text"])
             if row.get("Egyptian"):
                 ref = normalize_text(row["Egyptian"])
@@ -247,7 +424,10 @@ def main():
             print(f"Saved predictions to {args.output}")
         return
 
-    print(f"Loaded {args.checkpoint} ({saved['config']['cell_type'].upper()}, tok={tok_name}) on {args.device}.")
+    print(
+        f"Loaded {args.checkpoint} ({saved['config']['cell_type'].upper()}, tok={tok_name}, "
+        f"spans={use_spans}, beam={args.beam_size}, lp={args.length_penalty}) on {args.device}."
+    )
     if args.output is not None:
         print(f"Appending each prediction to {args.output}.")
     print("Enter Franco text (or 'quit' / 'exit' to stop):")
@@ -263,8 +443,17 @@ def main():
         result = predict_text(
             line, model, src_vocab, tgt_vocab, tok_name,
             src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
+            use_spans=use_spans, preserve_english=args.preserve_english,
+            extra_terms=extra_terms, beam_size=args.beam_size,
+            length_penalty=args.length_penalty,
+            no_repeat_ngram_size=args.no_repeat_ngram,
         )
         print("Arabic>", result["text"])
+        if result["early_eos_detected"] or result["span_mismatch"]:
+            print(
+                f"Warning> early_eos={result['early_eos_detected']}, "
+                f"span_mismatch={result['span_mismatch']}"
+            )
         if args.output is not None:
             append_prediction_csv(
                 args.output, line, result["text"], result["hit_decode_limit"], args.checkpoint

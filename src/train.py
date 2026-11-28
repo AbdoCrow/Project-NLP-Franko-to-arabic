@@ -5,6 +5,7 @@ import csv
 import gc
 import hashlib
 import json
+import math
 import random
 import re
 import time
@@ -22,6 +23,14 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from src.evaluate import evaluate_predictions
 from src.examples import iter_examples
 from src.preprocessing import normalize_text
+from src.spans import (
+    SPAN_CHAR,
+    augment_franco_for_training,
+    is_clean_training_pair,
+    mask_paired_spans,
+    mask_source_spans,
+    restore_spans,
+)
 from src.tokenization import (
     BOS_ID,
     BOS_TOKEN,
@@ -508,6 +517,9 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
         total_loss += loss.item() * target_count
         total_target_tokens += target_count
         total_tokens += target_count + int(source_lengths.sum().item())
+        del source_ids, target_ids, source_word_ids, logits, expected, loss
+        if device.type == "cuda" and torch.cuda.memory_reserved(device) > 3800 * 2**20:
+            torch.cuda.empty_cache()
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -716,19 +728,29 @@ def _vocab_from_counter(counts, min_freq=1, max_size=None):
     return vocab
 
 
-def build_streaming_vocabs(train_path, char_min_freq=100, word_min_freq=5, word_max_size=25000):
+def build_streaming_vocabs(train_path, char_min_freq=100, word_min_freq=5,
+                           word_max_size=25000, use_spans=False):
     """Stream train.jsonl once to build Franco/Egyptian char vocabs and a capped Franco word vocab."""
     src_chars, tgt_chars, src_words = Counter(), Counter(), Counter()
     with Path(train_path).open("r", encoding="utf-8") as stream:
         for line in stream:
             row = json.loads(line)
-            src_chars.update(row["Franco"])
-            tgt_chars.update(row["Egyptian"])
-            src_words.update(row["Franco"].lower().split())
+            fr, eg = row["Franco"], row["Egyptian"]
+            if use_spans:
+                if not is_clean_training_pair(fr, eg):
+                    continue
+                fr, eg, _ = mask_paired_spans(fr, eg)
+            src_chars.update(fr)
+            tgt_chars.update(eg)
+            src_words.update(fr.lower().split())
 
     src_vocab = _vocab_from_counter(src_chars, min_freq=char_min_freq)
     tgt_vocab = _vocab_from_counter(tgt_chars, min_freq=char_min_freq)
     src_word_vocab = _vocab_from_counter(src_words, min_freq=word_min_freq, max_size=word_max_size)
+    if use_spans:
+        for vocab in (src_vocab, tgt_vocab, src_word_vocab):
+            if SPAN_CHAR not in vocab:
+                vocab[SPAN_CHAR] = len(vocab)
     del src_chars, tgt_chars, src_words
     gc.collect()
     return src_vocab, tgt_vocab, src_word_vocab
@@ -819,6 +841,110 @@ def evaluate_streaming_split(model, path, src_vocab, tgt_vocab, tokenizer_name, 
     }
 
 
+@torch.inference_mode()
+def evaluate_generation_with_spans(model, raw_examples, src_vocab, tgt_vocab, device,
+                                   src_word_vocab=None, batch_size=256, beam_size=1,
+                                   length_penalty=0.8, no_repeat_ngram_size=18,
+                                   preserve_english=False):
+    """Evaluate Franco-only span-masked generation against unmasked Egyptian references."""
+    model.eval()
+    itos = invert_vocab(tgt_vocab)
+    masked_rows = []
+    span_lists = []
+    for row in raw_examples:
+        fr_masked, spans = mask_source_spans(row["Franco"], preserve_english=preserve_english)
+        masked_rows.append({
+            "ID": row["ID"],
+            "part": row["part"],
+            "Franco": fr_masked,
+            "Egyptian": row["Egyptian"],
+        })
+        span_lists.append(spans)
+
+    enc_rows = encode_examples(
+        masked_rows, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+    )
+    loader = _make_loader(enc_rows, batch_size=batch_size, shuffle=False, seed=0)
+    started = time.perf_counter()
+    records_by_idx = {}
+
+    for indices, source_ids, source_lengths, _, source_word_ids in loader:
+        source_ids = source_ids.to(device)
+        if source_word_ids is not None:
+            source_word_ids = source_word_ids.to(device)
+        generated, hit_limit = model.generate(
+            source_ids,
+            source_lengths,
+            source_word_ids=source_word_ids,
+            beam_size=beam_size,
+            length_penalty=length_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+        )
+        for idx, token_ids, capped in zip(indices, generated.cpu().tolist(), hit_limit.cpu().tolist()):
+            row = raw_examples[idx]
+            spans = span_lists[idx]
+            raw_pred = decode_ids(token_ids, itos, join_with="")
+            pred, exact_count = restore_spans(raw_pred, spans)
+
+            preserved = 0
+            cursor = 0
+            for sp in spans:
+                pos = pred.find(sp, cursor)
+                if pos != -1:
+                    preserved += 1
+                    cursor = pos + len(sp)
+
+            records_by_idx[idx] = {
+                "ID": row["ID"],
+                "part": row["part"],
+                "Franco": row["Franco"],
+                "Egyptian": row["Egyptian"],
+                "prediction": pred,
+                "hit_decode_limit": bool(capped),
+                "spans_total": len(spans),
+                "spans_preserved": preserved,
+                "span_count_matched": bool(exact_count),
+                "source_tokens": len(enc_rows[idx]["src_ids"]) - 1,
+                "target_tokens": len(enc_rows[idx]["tgt_ids"]) - 2,
+                "prediction_tokens": sum(val not in (PAD_ID, EOS_ID) for val in token_ids),
+            }
+
+    records = [records_by_idx[i] for i in range(len(raw_examples))]
+    metrics = evaluate_predictions(
+        [row["prediction"] for row in records],
+        [row["Egyptian"] for row in records],
+    )
+    total_spans = sum(row["spans_total"] for row in records)
+    preserved_spans = sum(row["spans_preserved"] for row in records)
+    metrics["decode_limit_hits"] = sum(row["hit_decode_limit"] for row in records)
+    metrics["eos_rate"] = 1.0 - metrics["decode_limit_hits"] / len(records)
+    metrics["protected_spans_total"] = total_spans
+    metrics["protected_spans_preserved"] = preserved_spans
+    metrics["protected_span_exact_rate"] = preserved_spans / total_spans if total_spans else 1.0
+    metrics["span_count_match_rate"] = sum(row["span_count_matched"] for row in records) / len(records)
+    metrics["mean_prediction_tokens"] = sum(row["prediction_tokens"] for row in records) / len(records)
+    metrics["mean_reference_tokens"] = sum(row["target_tokens"] for row in records) / len(records)
+    metrics["decode_seconds"] = time.perf_counter() - started
+    return metrics, records
+
+
+def _build_streaming_scheduler(optimizer, scheduler_type, total_steps, warmup_chunks, lr, min_lr):
+    if scheduler_type == "cosine":
+        min_ratio = min_lr / max(lr, 1e-12)
+        decay_steps = max(1, total_steps - warmup_chunks)
+
+        def lr_lambda(step):
+            if warmup_chunks > 0 and step < warmup_chunks:
+                return float(step + 1) / float(warmup_chunks)
+            progress = min(1.0, float(step - warmup_chunks) / float(decay_steps))
+            return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    return torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=2
+    )
+
+
 def fit_streaming(
     train_path="data/splits_full/train.jsonl",
     val_path="data/splits_full/val.jsonl",
@@ -832,6 +958,10 @@ def fit_streaming(
     val_monitor_size=2000,
     batch_size=256,
     lr=1.5e-3,
+    weight_decay=1e-4,
+    scheduler_type="plateau",
+    warmup_chunks=0,
+    min_lr=5e-5,
     label_smoothing=0.05,
     hidden_dim=256,
     num_layers=1,
@@ -845,6 +975,9 @@ def fit_streaming(
     resume=False,
     max_chunks=None,
     log_path=None,
+    use_spans=False,
+    augment_arabizi=False,
+    skip_test_eval=False,
 ):
     """Stream full-split training in bounded RAM chunks with periodic validation and resume support."""
     from src.models.rnn import Seq2Seq
@@ -857,6 +990,7 @@ def fit_streaming(
     with train_path.open("r", encoding="utf-8") as stream:
         total_train_lines = sum(1 for _ in stream)
     total_chunks = (total_train_lines + chunk_size - 1) // chunk_size
+    total_steps = epochs * total_chunks
 
     if resume:
         if not latest_path.exists():
@@ -865,11 +999,16 @@ def fit_streaming(
         src_vocab = saved["src_vocab"]
         tgt_vocab = saved["tgt_vocab"]
         src_word_vocab = saved["src_word_vocab"]
+        use_spans = saved.get("use_spans", use_spans)
+        scheduler_type = saved.get("scheduler_type", scheduler_type)
+        warmup_chunks = saved.get("warmup_chunks", warmup_chunks)
+        min_lr = saved.get("min_lr", min_lr)
+        weight_decay = saved.get("weight_decay", weight_decay)
         model = Seq2Seq(**saved["config"]).to(device)
         model.load_state_dict(saved["state_dict"])
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="min", factor=0.5, patience=2
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = _build_streaming_scheduler(
+            optimizer, scheduler_type, total_steps, warmup_chunks, lr, min_lr
         )
         optimizer.load_state_dict(saved["optimizer_state_dict"])
         scheduler.load_state_dict(saved["scheduler_state_dict"])
@@ -882,18 +1021,22 @@ def fit_streaming(
             start_epoch, start_chunk = saved["epoch"], saved["chunk"]
         _log_line(
             f"Resumed {latest_path} at epoch={start_epoch} after chunk={start_chunk}/{total_chunks} "
-            f"(best_val_CER={best_val_cer}, RSS={_rss_mb():.0f}MB)",
+            f"(best_val_CER={best_val_cer}, spans={use_spans}, RSS={_rss_mb():.0f}MB)",
             log_path,
         )
     else:
         t0 = time.perf_counter()
         src_vocab, tgt_vocab, src_word_vocab = build_streaming_vocabs(
-            train_path, char_min_freq=char_min_freq, word_min_freq=word_min_freq, word_max_size=word_max_size
+            train_path,
+            char_min_freq=char_min_freq,
+            word_min_freq=word_min_freq,
+            word_max_size=word_max_size,
+            use_spans=use_spans,
         )
         _log_line(
             f"Built vocabs in {time.perf_counter()-t0:.1f}s -> "
             f"Franco chars={len(src_vocab)}, Egyptian chars={len(tgt_vocab)}, "
-            f"Franco words={len(src_word_vocab)} (RSS={_rss_mb():.0f}MB)",
+            f"Franco words={len(src_word_vocab)}, spans={use_spans} (RSS={_rss_mb():.0f}MB)",
             log_path,
         )
         model = Seq2Seq(
@@ -909,9 +1052,9 @@ def fit_streaming(
             word_vocab_size=len(src_word_vocab),
             word_embedding_dim=word_embedding_dim,
         ).to(device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="min", factor=0.5, patience=2
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = _build_streaming_scheduler(
+            optimizer, scheduler_type, total_steps, warmup_chunks, lr, min_lr
         )
         best_val_cer = None
         history = []
@@ -920,15 +1063,30 @@ def fit_streaming(
 
     params = sum(p.numel() for p in model.parameters())
     _log_line(
-        f"Streaming BiGRU Hybrid | params={params:,} | train_lines={total_train_lines:,} "
-        f"({total_chunks} chunks/epoch) | epochs={epochs} | device={device}",
+        f"Streaming BiGRU Hybrid | params={params:,} | layers={model.config['num_layers']} | "
+        f"hidden={model.config['hidden_dim']} | spans={use_spans} | augment={augment_arabizi} | "
+        f"train_lines={total_train_lines:,} ({total_chunks} chunks/epoch) | epochs={epochs} | device={device}",
         log_path,
     )
 
     val_raw = _sample_jsonl_split(val_path, val_monitor_size, seed=seed)
-    val_enc = encode_examples(val_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab)
-    val_loader = _make_loader(val_enc, batch_size=batch_size, shuffle=False, seed=seed)
-    del val_raw
+    if use_spans:
+        val_paired = []
+        for r in val_raw:
+            fr_m, eg_m, _ = mask_paired_spans(r["Franco"], r["Egyptian"])
+            val_paired.append({"ID": r["ID"], "part": r["part"], "Franco": fr_m, "Egyptian": eg_m})
+        val_enc_loss = encode_examples(
+            val_paired, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+        )
+        del val_paired
+    else:
+        val_enc_loss = encode_examples(
+            val_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+        )
+    val_loader = _make_loader(val_enc_loss, batch_size=batch_size, shuffle=False, seed=seed)
+    if not use_spans:
+        val_enc = val_enc_loss
+        del val_raw
     gc.collect()
 
     processed_chunks = 0
@@ -938,28 +1096,63 @@ def fit_streaming(
             if epoch == start_epoch and chunk_num <= start_chunk:
                 continue
 
-            chunk_len = len(raw_chunk)
-            enc_chunk = encode_examples(
-                raw_chunk, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
-            )
-            del raw_chunk
+            if use_spans:
+                aug_rng = random.Random(seed + epoch * 10000 + chunk_num)
+                prepared = []
+                for row in raw_chunk:
+                    fr, eg = row["Franco"], row["Egyptian"]
+                    if not is_clean_training_pair(fr, eg):
+                        continue
+                    fr_m, eg_m, _ = mask_paired_spans(fr, eg)
+                    if augment_arabizi:
+                        fr_m = augment_franco_for_training(fr_m, eg_m, aug_rng, prob=0.15)
+                    prepared.append({
+                        "ID": row["ID"],
+                        "part": row["part"],
+                        "Franco": fr_m,
+                        "Egyptian": eg_m,
+                    })
+                del raw_chunk
+                chunk_len = len(prepared)
+                enc_chunk = encode_examples(
+                    prepared, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+                )
+                del prepared
+            else:
+                chunk_len = len(raw_chunk)
+                enc_chunk = encode_examples(
+                    raw_chunk, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+                )
+                del raw_chunk
+
             for item in enc_chunk:
                 item.pop("Franco", None)
                 item.pop("Egyptian", None)
             loader = _make_loader(
                 enc_chunk, batch_size=batch_size, shuffle=True, seed=seed + epoch * 1000 + chunk_num
             )
+            chunk_lr = optimizer.param_groups[0]["lr"]
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
             train_stats = train_epoch(
                 model, loader, optimizer, device, label_smoothing=label_smoothing
             )
+            peak_vram_mb = (
+                torch.cuda.max_memory_reserved(device) / 2**20 if device.type == "cuda" else 0.0
+            )
+            if scheduler_type == "cosine":
+                scheduler.step()
             examples_seen += chunk_len
             processed_chunks += 1
             del enc_chunk, loader
             gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
             _log_line(
                 f"Epoch {epoch}/{epochs} | Chunk {chunk_num:2d}/{total_chunks} | "
                 f"seen={examples_seen:,} | train_loss={train_stats['train_loss']:.4f} | "
+                f"lr={chunk_lr:.6f} | peakVRAM={peak_vram_mb:.0f}MB | "
                 f"{train_stats['train_seconds']:.1f}s | RSS={_rss_mb():.0f}MB",
                 log_path,
             )
@@ -967,10 +1160,20 @@ def fit_streaming(
             hit_max = max_chunks is not None and processed_chunks >= max_chunks
             if chunk_num % eval_every_chunks == 0 or chunk_num == total_chunks or hit_max:
                 val_loss = evaluate_loss(model, val_loader, device)
-                scheduler.step(val_loss)
-                val_metrics, _ = evaluate_generation(
-                    model, val_enc, tgt_vocab, "char", device, batch_size=batch_size
-                )
+                if scheduler_type == "plateau":
+                    scheduler.step(val_loss)
+                if use_spans:
+                    val_metrics, _ = evaluate_generation_with_spans(
+                        model, val_raw, src_vocab, tgt_vocab, device,
+                        src_word_vocab=src_word_vocab, batch_size=batch_size,
+                        beam_size=1, no_repeat_ngram_size=18,
+                    )
+                    span_str = f" | spans={val_metrics['protected_span_exact_rate']:.1%}"
+                else:
+                    val_metrics, _ = evaluate_generation(
+                        model, val_enc, tgt_vocab, "char", device, batch_size=batch_size
+                    )
+                    span_str = ""
                 entry = {
                     "epoch": epoch,
                     "chunk": chunk_num,
@@ -985,8 +1188,8 @@ def fit_streaming(
                 _log_line(
                     f"  -> EVAL E{epoch} C{chunk_num}: val_loss={val_loss:.4f} | "
                     f"val_CER={val_metrics['cer']:.4f} | val_WER={val_metrics['wer']:.4f} | "
-                    f"exact={val_metrics['exact_match']:.2%} | EOS={val_metrics['eos_rate']:.1%} | "
-                    f"lr={entry['lr']:.6f}",
+                    f"exact={val_metrics['exact_match']:.2%} | EOS={val_metrics['eos_rate']:.1%}"
+                    f"{span_str} | lr={entry['lr']:.6f}",
                     log_path,
                 )
 
@@ -998,6 +1201,11 @@ def fit_streaming(
                         "tgt_vocab": tgt_vocab,
                         "tokenizer_name": "char",
                         "src_word_vocab": src_word_vocab,
+                        "use_spans": use_spans,
+                        "scheduler_type": scheduler_type,
+                        "warmup_chunks": warmup_chunks,
+                        "min_lr": min_lr,
+                        "weight_decay": weight_decay,
                         "optimizer_state_dict": optimizer.state_dict(),
                         "scheduler_state_dict": scheduler.state_dict(),
                         "epoch": epoch,
@@ -1023,6 +1231,7 @@ def fit_streaming(
                             "tgt_vocab": tgt_vocab,
                             "tokenizer_name": "char",
                             "src_word_vocab": src_word_vocab,
+                            "use_spans": use_spans,
                             "epoch": epoch,
                             "chunk": chunk_num,
                             "metrics": val_metrics,
@@ -1032,6 +1241,8 @@ def fit_streaming(
                         checkpoint_path,
                     )
                     _log_line(f"  -> Saved new best checkpoint ({checkpoint_path}) CER={best_val_cer:.4f}", log_path)
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
 
             if hit_max:
                 stop_early = True
@@ -1043,38 +1254,69 @@ def fit_streaming(
     if max_chunks is not None:
         return {"history": history, "best_val_cer": best_val_cer, "smoke_stopped": True}
 
-    # Final evaluation on untouched test splits using best saved weights.
     best_saved = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(best_saved["state_dict"])
     final_report = {
         "checkpoint": str(checkpoint_path),
         "best_epoch": best_saved["epoch"],
         "best_chunk": best_saved["chunk"],
+        "use_spans": use_spans,
         "best_val_metrics": best_saved["metrics"],
     }
 
-    if shared_test_path and Path(shared_test_path).exists():
-        shared_raw = load_jsonl_split(shared_test_path)
-        shared_enc = encode_examples(
-            shared_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
-        )
-        shared_metrics, _ = evaluate_generation(
-            model, shared_enc, tgt_vocab, "char", device, batch_size=batch_size
-        )
-        final_report["shared_2k_test"] = shared_metrics
-        _log_line(f"FINAL Shared 2K Test: {json.dumps(shared_metrics)}", log_path)
-        del shared_raw, shared_enc
-        gc.collect()
-
-    if test_path and Path(test_path).exists():
-        full_test_metrics = evaluate_streaming_split(
-            model, test_path, src_vocab, tgt_vocab, "char", device,
-            src_word_vocab=src_word_vocab, batch_size=batch_size,
-        )
-        final_report["full_test"] = full_test_metrics
-        _log_line(f"FINAL Full Test: {json.dumps(full_test_metrics)}", log_path)
-
     from src.predict import predict_text
+
+    if skip_test_eval:
+        # Locked-test mode: evaluate strictly on validation data & stress tests only.
+        if use_spans:
+            val_2k_beam, _ = evaluate_generation_with_spans(
+                model, val_raw, src_vocab, tgt_vocab, device,
+                src_word_vocab=src_word_vocab, batch_size=batch_size,
+                beam_size=4, no_repeat_ngram_size=18,
+            )
+            final_report["val_2k_beam4"] = val_2k_beam
+            _log_line(f"FINAL Val 2K (Beam=4): {json.dumps(val_2k_beam)}", log_path)
+
+            val_10k_raw = _sample_jsonl_split(val_path, 10000, seed=seed + 99)
+            val_10k_greedy, _ = evaluate_generation_with_spans(
+                model, val_10k_raw, src_vocab, tgt_vocab, device,
+                src_word_vocab=src_word_vocab, batch_size=batch_size,
+                beam_size=1, no_repeat_ngram_size=18,
+            )
+            final_report["val_10k_greedy"] = val_10k_greedy
+            _log_line(f"FINAL Val 10K (Greedy): {json.dumps(val_10k_greedy)}", log_path)
+            del val_10k_raw
+            gc.collect()
+    else:
+        if shared_test_path and Path(shared_test_path).exists():
+            shared_raw = load_jsonl_split(shared_test_path)
+            if use_spans:
+                shared_metrics, _ = evaluate_generation_with_spans(
+                    model, shared_raw, src_vocab, tgt_vocab, device,
+                    src_word_vocab=src_word_vocab, batch_size=batch_size,
+                    beam_size=4, no_repeat_ngram_size=18,
+                )
+            else:
+                shared_enc = encode_examples(
+                    shared_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+                )
+                shared_metrics, _ = evaluate_generation(
+                    model, shared_enc, tgt_vocab, "char", device, batch_size=batch_size
+                )
+                del shared_enc
+            final_report["shared_2k_test"] = shared_metrics
+            _log_line(f"FINAL Shared 2K Test: {json.dumps(shared_metrics)}", log_path)
+            del shared_raw
+            gc.collect()
+
+        if test_path and Path(test_path).exists() and not use_spans:
+            full_test_metrics = evaluate_streaming_split(
+                model, test_path, src_vocab, tgt_vocab, "char", device,
+                src_word_vocab=src_word_vocab, batch_size=batch_size,
+            )
+            final_report["full_test"] = full_test_metrics
+            _log_line(f"FINAL Full Test: {json.dumps(full_test_metrics)}", log_path)
+
     pdf_preds = {}
     for sent in (
         "ana 3ayza aroo7 el gam3a",
@@ -1082,7 +1324,11 @@ def fit_streaming(
         "ana mesh fahma el mawdoo3",
         "momken tes3edny?",
     ):
-        out = predict_text(sent, model, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab)
+        out = predict_text(
+            sent, model, src_vocab, tgt_vocab, "char",
+            src_word_vocab=src_word_vocab, use_spans=use_spans,
+            beam_size=4, no_repeat_ngram_size=18,
+        )
         pdf_preds[sent] = out
         _log_line(f"  PDF: {sent} -> {out['text']} (hit_limit={out['hit_decode_limit']})", log_path)
     final_report["pdf_predictions"] = pdf_preds
@@ -1093,7 +1339,9 @@ def fit_streaming(
             t4_rows = list(csv.DictReader(stream))
         if t4_rows:
             t4_pred = predict_text(
-                t4_rows[0]["Franco"], model, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+                t4_rows[0]["Franco"], model, src_vocab, tgt_vocab, "char",
+                src_word_vocab=src_word_vocab, use_spans=use_spans,
+                beam_size=4, no_repeat_ngram_size=18,
             )
             t4_metrics = evaluate_predictions(
                 [normalize_text(t4_pred["text"])], [normalize_text(t4_rows[0]["Egyptian"])]
@@ -1101,9 +1349,38 @@ def fit_streaming(
             final_report["test4_csv"] = {**t4_metrics, "text": t4_pred["text"]}
             _log_line(f"FINAL test4.csv metrics: {json.dumps(t4_metrics)}", log_path)
 
-    metrics_path = train_path.parent / "gru_full_metrics.json"
+    extra_path = Path("extra test.csv")
+    if extra_path.exists():
+        with extra_path.open("r", encoding="utf-8-sig", newline="") as stream:
+            extra_rows = list(csv.DictReader(stream))
+        extra_out = []
+        seen_inputs = set()
+        for r in extra_rows:
+            fr = r.get("Franco", "")
+            if not fr or fr in seen_inputs:
+                continue
+            seen_inputs.add(fr)
+            p_default = predict_text(
+                fr, model, src_vocab, tgt_vocab, "char",
+                src_word_vocab=src_word_vocab, use_spans=use_spans,
+                preserve_english=False, beam_size=4, no_repeat_ngram_size=18,
+            )
+            p_eng = predict_text(
+                fr, model, src_vocab, tgt_vocab, "char",
+                src_word_vocab=src_word_vocab, use_spans=use_spans,
+                preserve_english=True, beam_size=4, no_repeat_ngram_size=18,
+            )
+            extra_out.append({
+                "Franco": fr,
+                "default_tier1": p_default,
+                "preserve_english": p_eng,
+            })
+        final_report["extra_test_csv"] = extra_out
+
+    report_name = "gru_v2_val_metrics.json" if skip_test_eval else "gru_full_metrics.json"
+    metrics_path = train_path.parent / report_name
     metrics_path.write_text(json.dumps(final_report, ensure_ascii=False, indent=2), encoding="utf-8")
-    _log_line(f"Saved full evaluation report to {metrics_path}", log_path)
+    _log_line(f"Saved evaluation report to {metrics_path}", log_path)
     return final_report
 
 
@@ -1130,6 +1407,16 @@ def main():
     parser.add_argument("--eval-every-chunks", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--scheduler", type=str, choices=["plateau", "cosine"], default="plateau")
+    parser.add_argument("--warmup-chunks", type=int, default=0)
+    parser.add_argument("--min-lr", type=float, default=5e-5)
+    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--num-layers", type=int, default=1)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--use-spans", action="store_true")
+    parser.add_argument("--augment-arabizi", action="store_true")
+    parser.add_argument("--skip-test-eval", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--max-chunks", type=int, default=None)
     parser.add_argument("--log-file", type=Path, default=None)
@@ -1154,8 +1441,8 @@ def main():
         fit_streaming(
             train_path=args.train_path,
             val_path=args.val_path,
-            test_path=args.test_path,
-            shared_test_path=args.shared_test_path,
+            test_path=None if args.skip_test_eval else args.test_path,
+            shared_test_path=None if args.skip_test_eval else args.shared_test_path,
             checkpoint_path=args.checkpoint,
             latest_path=args.latest,
             epochs=args.epochs,
@@ -1163,6 +1450,16 @@ def main():
             eval_every_chunks=args.eval_every_chunks,
             batch_size=args.batch_size,
             lr=args.lr,
+            weight_decay=args.weight_decay,
+            scheduler_type=args.scheduler,
+            warmup_chunks=args.warmup_chunks,
+            min_lr=args.min_lr,
+            hidden_dim=args.hidden_dim,
+            num_layers=args.num_layers,
+            dropout=args.dropout,
+            use_spans=args.use_spans,
+            augment_arabizi=args.augment_arabizi,
+            skip_test_eval=args.skip_test_eval,
             resume=args.resume,
             max_chunks=args.max_chunks,
             log_path=args.log_file,

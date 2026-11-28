@@ -1,0 +1,250 @@
+"""Protected span masking/restoration, training pair filtering, and Arabizi augmentation."""
+
+import re
+
+# Private-Use sentinel character (1 token, never collides with normal Franco/Arabic text).
+SPAN_CHAR = "\uE000"
+
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+_ARABIC_PREFIX_DIGIT_RE = re.compile(r"^(?:El|Al|Wel|Bel|Fel|Lel)[0-9]")
+
+# Tier 1: competition-safe structured spans (never touch Arabizi digits embedded in words).
+_TIER1_PATTERNS = [
+    # URLs and emails
+    r"https?://[^\s<>\"')\]،؛؟]+|www\.[^\s<>\"')\]،؛؟]+",
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+    # Windows and multi-segment Unix file paths
+    r"[A-Za-z]:\\[^\s\"'،؛؟<>|]+",
+    r"(?<![A-Za-z0-9])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+",
+    # Filenames with common extensions (including leading-dot like .pptx)
+    r"(?<![A-Za-z0-9])(?:[A-Za-z0-9_-]*)\.(?:py|js|ts|tsx|jsx|java|cpp|cc|cxx|hpp|c|h|cs|go|rs|rb|php|sh|bat|ps1|json|yaml|yml|toml|ini|xml|csv|tsv|txt|pdf|pptx|ppt|docx|doc|xlsx|xls|html|htm|css|scss|md|sql|log|zip|tar|gz|rar|exe|dll|png|jpg|jpeg|gif|svg|mp4|mp3|wav|pt|pth|ckpt|onnx|ipynb)\b",
+    # Web domains
+    r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|edu|gov|io|ai|eg|co|uk|dev|app)\b",
+    # Code / complexity / slash-acronym / tech-version tokens
+    r"O\([A-Za-z0-9^*/+\- ]{1,16}\)",
+    r"\b[A-Z]{2,5}/[A-Z]{2,5}\b",
+    r"\b[A-Za-z]+(?:\+\+|#)(?=\s|$|[,.;:!?،؛؟\"'])",
+    r"\b[A-Z]{2,}(?:-)?[0-9]+[A-Za-z]*\b",
+    # Clock times (e.g., 2:45 AM, 11:30 PM, 10:00)
+    r"\b[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\s?(?:AM|PM|am|pm))?\b",
+    # Comma-formatted numbers, decimals, ratios, numeric units, hashtags, percentages, integers
+    r"(?<![A-Za-z0-9'])#?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?%?(?![A-Za-z0-9'])",
+    r"(?<![A-Za-z0-9'])#?[0-9]+\.[0-9]+%?(?![A-Za-z0-9'])",
+    r"(?<![A-Za-z0-9'])[0-9]+/[0-9]+(?:/[0-9]+)?(?![A-Za-z0-9'])",
+    r"(?<![A-Za-z0-9'])(?:[0-9]{2,}|[0-9]+\.[0-9]+|[014])(?:ms|us|ns|px|fps|kg|km|cm|mm)(?![A-Za-z0-9'])",
+    r"(?<![A-Za-z0-9'])[0-9]+(?:\.[0-9]+)?(?:Hz|kHz|MHz|GHz|KB|MB|GB|TB|PB|EGP|USD|EUR)(?![A-Za-z0-9'])",
+    r"(?<![A-Za-z0-9'])#[0-9]+(?![A-Za-z0-9'])",
+    r"(?<![A-Za-z0-9'])[0-9]+%(?![A-Za-z0-9'])",
+    r"(?<![A-Za-z0-9'])[0-9]+(?![A-Za-z0-9'])",
+]
+STRUCTURED_SPAN_RE = re.compile("|".join(_TIER1_PATTERNS))
+
+# Tier 2: ALL-CAPS acronyms and CamelCase / mixed-alphanumeric tech names (optional at inference).
+_TIER2_PATTERNS = [
+    r"\b[A-Z]{2,6}s?\b",
+    r"\b[A-Za-z]*[a-z][A-Z][A-Za-z]*\b",
+    r"\b[A-Z][A-Za-z]*-[A-Z][A-Za-z]*\b",
+    r"\b[A-Z][a-z]+[014][A-Za-z0-9]*\b",
+]
+ENGLISH_TECH_SPAN_RE = re.compile("|".join(_TIER2_PATTERNS))
+
+
+def _trim_match_span(text, start, end):
+    """Strip trailing sentence punctuation from URLs/paths so punctuation stays outside the span."""
+    segment = text[start:end]
+    if segment.startswith(("http://", "https://", "www.")):
+        stripped = segment.rstrip(".,;:!?،؛؟)\"'")
+        end = start + len(stripped)
+    elif len(segment) > 3 and segment[1:3] == ":\\":
+        stripped = segment.rstrip(",;:!?،؛؟)\"'")
+        end = start + len(stripped)
+    return start, end
+
+
+def _collect_candidate_spans(text, preserve_english=False, extra_terms=None):
+    """Find non-overlapping protected spans sorted left-to-right."""
+    candidates = []
+
+    if extra_terms:
+        terms = sorted({t.strip() for t in extra_terms if t and t.strip()}, key=len, reverse=True)
+        if terms:
+            pattern = re.compile(
+                "|".join(
+                    (r"\b" + re.escape(t) + r"\b" if t[0].isalnum() and t[-1].isalnum() else re.escape(t))
+                    for t in terms
+                )
+            )
+            for match in pattern.finditer(text):
+                candidates.append((match.start(), match.end()))
+
+    for match in STRUCTURED_SPAN_RE.finditer(text):
+        start, end = _trim_match_span(text, match.start(), match.end())
+        if end > start:
+            candidates.append((start, end))
+
+    if preserve_english:
+        for match in ENGLISH_TECH_SPAN_RE.finditer(text):
+            token = match.group(0)
+            if _ARABIC_PREFIX_DIGIT_RE.match(token):
+                continue
+            candidates.append((match.start(), match.end()))
+
+    # Keep longest match on overlap, then resolve left-to-right.
+    candidates.sort(key=lambda span: (span[0], -(span[1] - span[0])))
+    selected = []
+    last_end = 0
+    for start, end in candidates:
+        if start >= last_end:
+            selected.append((start, end, text[start:end]))
+            last_end = end
+    return selected
+
+
+def mask_source_spans(text, preserve_english=False, extra_terms=None):
+    """Replace protected spans in Franco input with SPAN_CHAR and return (masked_text, spans)."""
+    selected = _collect_candidate_spans(
+        text, preserve_english=preserve_english, extra_terms=extra_terms
+    )
+    if not selected:
+        return text, []
+
+    parts = []
+    spans = []
+    cursor = 0
+    for start, end, span_text in selected:
+        parts.append(text[cursor:start])
+        parts.append(SPAN_CHAR)
+        spans.append(span_text)
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts), spans
+
+
+def _has_clean_boundaries(text, pos, length):
+    if text[pos].isalnum() and pos > 0 and text[pos - 1].isalnum():
+        return False
+    end = pos + length
+    if text[end - 1].isalnum() and end < len(text) and text[end].isalnum():
+        return False
+    return True
+
+
+def mask_paired_spans(franco, egyptian):
+    """Replace candidate spans with SPAN_CHAR in both strings only when identical spans align in order."""
+    candidates = _collect_candidate_spans(franco, preserve_english=True)
+    if not candidates:
+        return franco, egyptian, []
+
+    fr_matches = []
+    eg_matches = []
+    matched_spans = []
+    eg_cursor = 0
+
+    for f_start, f_end, span_text in candidates:
+        search_from = eg_cursor
+        found_pos = -1
+        while True:
+            pos = egyptian.find(span_text, search_from)
+            if pos == -1:
+                break
+            if _has_clean_boundaries(egyptian, pos, len(span_text)):
+                found_pos = pos
+                break
+            search_from = pos + 1
+
+        if found_pos != -1:
+            fr_matches.append((f_start, f_end))
+            eg_matches.append((found_pos, found_pos + len(span_text)))
+            matched_spans.append(span_text)
+            eg_cursor = found_pos + len(span_text)
+
+    if not matched_spans:
+        return franco, egyptian, []
+
+    def _apply(text, spans_pos):
+        out = []
+        cursor = 0
+        for s, e in spans_pos:
+            out.append(text[cursor:s])
+            out.append(SPAN_CHAR)
+            cursor = e
+        out.append(text[cursor:])
+        return "".join(out)
+
+    return _apply(franco, fr_matches), _apply(egyptian, eg_matches), matched_spans
+
+
+def restore_spans(predicted_text, spans):
+    """Substitute predicted SPAN_CHAR slots back to original spans in order."""
+    if not spans and SPAN_CHAR not in predicted_text:
+        return predicted_text, True
+
+    emitted_count = predicted_text.count(SPAN_CHAR)
+    out = []
+    span_idx = 0
+    for ch in predicted_text:
+        if ch == SPAN_CHAR:
+            if span_idx < len(spans):
+                out.append(spans[span_idx])
+                span_idx += 1
+        else:
+            out.append(ch)
+    return "".join(out), (emitted_count == len(spans))
+
+
+def is_clean_training_pair(franco, egyptian):
+    """Reject corrupted training targets where Egyptian is pure/mostly Latin noise."""
+    if not franco or not egyptian or SPAN_CHAR in franco or SPAN_CHAR in egyptian:
+        return False
+    eg_ar = len(_ARABIC_LETTER_RE.findall(egyptian))
+    eg_la = len(_LATIN_LETTER_RE.findall(egyptian))
+    if eg_la > 0 and eg_ar == 0:
+        return False
+    if eg_la > eg_ar and eg_la >= 10:
+        return False
+    return True
+
+
+_LOWER_FRANCO_WORD_RE = re.compile(r"^[a-z0-9']+$")
+
+
+def augment_franco_for_training(franco, egyptian, rng, prob=0.15):
+    """Apply lightweight, target-conditioned Arabizi spelling augmentation for training only."""
+    if rng.random() > prob:
+        return franco
+
+    has_ghain = "غ" in egyptian
+    has_khaa = "خ" in egyptian
+    has_alef_qaf = ("أق" in egyptian or "اق" in egyptian or "أع" in egyptian or "اع" in egyptian)
+
+    tokens = franco.split(" ")
+    out_tokens = []
+    for tok in tokens:
+        if SPAN_CHAR in tok:
+            out_tokens.append(tok)
+            continue
+
+        # Toggle el- / wel- / bel- / fel- / lel- hyphenation on lowercase words.
+        if "-" in tok and rng.random() < 0.4:
+            parts = tok.split("-", 1)
+            if parts[0].lower() in ("el", "wel", "bel", "fel", "lel") and _LOWER_FRANCO_WORD_RE.match(parts[1]):
+                out_tokens.append(parts[0] + " " + parts[1])
+                continue
+
+        if _LOWER_FRANCO_WORD_RE.match(tok):
+            updated = tok
+            if has_ghain and ("gh" in updated or "3'" in updated) and rng.random() < 0.5:
+                if "3'" in updated:
+                    updated = updated.replace("3'", "8")
+                elif "gh" in updated:
+                    updated = updated.replace("gh", "8" if rng.random() < 0.5 else "3'")
+            if has_khaa and "kh" in updated and rng.random() < 0.5:
+                updated = updated.replace("kh", "5")
+            if has_alef_qaf and updated.startswith(("a2", "a3")) and len(updated) >= 4 and rng.random() < 0.5:
+                updated = "2" + updated
+            out_tokens.append(updated)
+        else:
+            out_tokens.append(tok)
+
+    return " ".join(out_tokens)

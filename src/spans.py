@@ -6,13 +6,26 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
+from src.lexicons import (
+    ENGLISH_BRIDGE_WORDS,
+    ENGLISH_LEADING_BRIDGE_WORDS,
+    ENGLISH_WORDS,
+    FRANCO_COLLISION_BLOCKLIST,
+    FRANCO_HYPHEN_PREFIXES,
+)
+
 # Private-Use sentinel character (1 token, never collides with normal Franco/Arabic text).
 SPAN_CHAR = "\uE000"
 
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
 _LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+_ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _ARABIC_PREFIX_DIGIT_RE = re.compile(r"^(?:El|Al|Wel|Bel|Fel|Lel)[0-9]")
+_ARABIZI_WORD_DIGIT_RE = re.compile(r"[235789]")
 _PASSTHROUGH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9+#.-]{1,23}(?![A-Za-z0-9_])")
+_SIMPLE_WORD_RE = re.compile(r"\b[A-Za-z0-9_]+\b")
+_ALPHA_WORD_RE = re.compile(r"(?<![A-Za-z0-9_'-])[A-Za-z]{2,}(?![A-Za-z0-9_'-])")
+_SIMPLE_TERM_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 _KNOWN_FILE_EXTS = (
     r"py|js|ts|tsx|jsx|java|cpp|cc|cxx|hpp|c|h|cs|go|rs|rb|php|sh|bat|ps1|"
@@ -20,19 +33,6 @@ _KNOWN_FILE_EXTS = (
     r"html|htm|css|scss|md|sql|log|zip|tar|gz|rar|exe|dll|png|jpg|jpeg|gif|svg|"
     r"mp4|mp3|wav|pt|pth|ckpt|onnx|ipynb"
 )
-
-# High-frequency Egyptian Franco words that collide with English/Latin words.
-FRANCO_COLLISION_BLOCKLIST = frozenset({
-    "el", "al", "ana", "enta", "enti", "howa", "heya", "ehna", "men", "min",
-    "fe", "fi", "bas", "la", "ma", "ya", "da", "di", "de", "eh", "oh", "ah",
-    "aw", "law", "kol", "tab", "had", "mat", "can", "kan", "mesh", "msh",
-    "hat", "far", "ram", "ban", "bar", "war", "tar", "dam", "gam", "sal",
-    "mal", "hal", "bal", "dal", "gal", "sin", "bin", "din", "fin", "man",
-    "yom", "nom", "bad", "sad", "mad", "hot", "bet", "her", "sir", "was",
-    "has", "may", "say", "ash", "bat", "fat", "ham", "jar", "lap", "lot",
-    "pad", "pat", "rat", "raw", "rob", "sat", "saw", "shy", "tan", "tap",
-    "tin", "ton", "yam",
-})
 
 # Tier 1: competition-safe structured spans (never touch Arabizi digits embedded in words).
 _TIER1_PATTERNS = [
@@ -67,10 +67,11 @@ _TIER1_PATTERNS = [
 ]
 STRUCTURED_SPAN_RE = re.compile("|".join(_TIER1_PATTERNS))
 
-# Tier 2: interactive-demo English/code spans (CLI flags, snake_case, ALL-CAPS, CamelCase).
+# Tier 2: interactive-demo English/code spans (CLI flags, snake_case, kebab-case packages, ALL-CAPS, CamelCase).
 _TIER2_PATTERNS = [
     r"(?<![A-Za-z0-9-])--[A-Za-z][A-Za-z0-9-]*",
     r"\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b",
+    r"\b[a-z]{2,}(?:-[a-z0-9]{2,})+\b",
     r"\b[A-Z]{2,6}s?\b",
     r"\b[A-Za-z]*[a-z][A-Z][A-Za-z]*\b",
     r"\b[A-Z][A-Za-z]*-[A-Z][A-Za-z]*\b",
@@ -79,14 +80,36 @@ _TIER2_PATTERNS = [
 ENGLISH_TECH_SPAN_RE = re.compile("|".join(_TIER2_PATTERNS))
 
 
+def _is_franco_hyphenated(token):
+    """Reject hyphenated Egyptian Franco compounds (e.g. el-gam3a, wel-beit, El-Tejareb, ba3d-keda)."""
+    if "-" not in token or token.startswith("--"):
+        return False
+    parts = token.split("-")
+    if parts[0].lower() in FRANCO_HYPHEN_PREFIXES:
+        return True
+    # Reject Arabizi-digit words mixed with lowercase letters (e.g. ba3d-keda, 7a2ee2a-di).
+    for part in parts:
+        if _LATIN_LETTER_RE.search(part) and _ARABIZI_WORD_DIGIT_RE.search(part):
+            return True
+    return False
+
+
 @lru_cache(maxsize=16)
-def _compile_terms_pattern(terms_tuple):
+def _prepare_terms_matcher(terms_tuple):
+    cleaned = sorted({t.strip() for t in terms_tuple if t and t.strip()}, key=len, reverse=True)
+    if not cleaned:
+        return frozenset(), None, True
+    simple = frozenset(t for t in cleaned if _SIMPLE_TERM_RE.match(t))
+    complex_terms = [t for t in cleaned if t not in simple]
+    all_require_alnum = all(_ASCII_ALNUM_RE.search(t) is not None for t in cleaned)
+    if not complex_terms:
+        return simple, None, all_require_alnum
     parts = []
-    for term in terms_tuple:
+    for term in complex_terms:
         prefix = r"\b" if term[0].isalnum() else ""
         suffix = r"\b" if term[-1].isalnum() else ""
         parts.append(prefix + re.escape(term) + suffix)
-    return re.compile("|".join(parts))
+    return simple, re.compile("|".join(parts)), all_require_alnum
 
 
 def load_keep_terms(keep_terms=None, keep_terms_file=None, base_terms=None):
@@ -173,15 +196,77 @@ def _trim_match_span(text, start, end):
     return start, end
 
 
-def _collect_candidate_spans(text, preserve_english=False, extra_terms=None):
+def _absorb_leading_bridge_words(text, start, min_start):
+    """Extend an English span start leftwards over unambiguous leading bridge words (e.g. 'the', 'before')."""
+    while start > min_start and text[start - 1] == " ":
+        word_end = start - 1
+        word_start = word_end
+        while word_start > min_start and text[word_start - 1].isalpha():
+            word_start -= 1
+        if word_start == word_end:
+            break
+        if word_start > min_start and not text[word_start - 1].isspace():
+            break
+        word = text[word_start:word_end]
+        if word.isascii() and word.lower() in ENGLISH_LEADING_BRIDGE_WORDS:
+            start = word_start
+        else:
+            break
+    return start
+
+
+def _merge_english_phrases(text, selected):
+    """Merge adjacent English spans (and short English bridge words between them) into single spans."""
+    if not selected:
+        return selected
+
+    expanded = []
+    prev_end = 0
+    for start, end, span_text in selected:
+        if _LATIN_LETTER_RE.search(span_text):
+            start = _absorb_leading_bridge_words(text, start, prev_end)
+            span_text = text[start:end]
+        expanded.append((start, end, span_text))
+        prev_end = end
+
+    merged = [expanded[0]]
+    for start, end, span_text in expanded[1:]:
+        prev_start, prev_end, prev_text = merged[-1]
+        gap = text[prev_end:start]
+        both_alpha = bool(_LATIN_LETTER_RE.search(prev_text) and _LATIN_LETTER_RE.search(span_text))
+        can_merge = False
+        if both_alpha and "\n" not in gap:
+            stripped_gap = gap.strip()
+            if not stripped_gap:
+                can_merge = True
+            else:
+                gap_words = stripped_gap.split()
+                if (
+                    len(gap_words) <= 2
+                    and all(w.isascii() and w.isalpha() and w.lower() in ENGLISH_BRIDGE_WORDS for w in gap_words)
+                ):
+                    can_merge = True
+        if can_merge:
+            merged[-1] = (prev_start, end, text[prev_start:end])
+        else:
+            merged.append((start, end, span_text))
+    return merged
+
+
+def _collect_candidate_spans(text, preserve_english=False, extra_terms=None,
+                             preserve_english_words=False):
     """Find non-overlapping protected spans sorted left-to-right."""
     candidates = []
+    use_tier2 = preserve_english or preserve_english_words
 
     if extra_terms:
-        terms = tuple(sorted({t.strip() for t in extra_terms if t and t.strip()}, key=len, reverse=True))
-        if terms:
-            pattern = _compile_terms_pattern(terms)
-            for match in pattern.finditer(text):
+        simple_terms, complex_pattern, _ = _prepare_terms_matcher(tuple(extra_terms))
+        if simple_terms:
+            for match in _SIMPLE_WORD_RE.finditer(text):
+                if match.group(0) in simple_terms:
+                    candidates.append((match.start(), match.end()))
+        if complex_pattern is not None:
+            for match in complex_pattern.finditer(text):
                 candidates.append((match.start(), match.end()))
 
     for match in STRUCTURED_SPAN_RE.finditer(text):
@@ -189,12 +274,17 @@ def _collect_candidate_spans(text, preserve_english=False, extra_terms=None):
         if end > start:
             candidates.append((start, end))
 
-    if preserve_english:
+    if use_tier2:
         for match in ENGLISH_TECH_SPAN_RE.finditer(text):
             token = match.group(0)
-            if _ARABIC_PREFIX_DIGIT_RE.match(token):
+            if _ARABIC_PREFIX_DIGIT_RE.match(token) or _is_franco_hyphenated(token):
                 continue
             candidates.append((match.start(), match.end()))
+
+    if preserve_english_words:
+        for match in _ALPHA_WORD_RE.finditer(text):
+            if match.group(0).lower() in ENGLISH_WORDS:
+                candidates.append((match.start(), match.end()))
 
     # Keep longest match on overlap, then resolve left-to-right.
     candidates.sort(key=lambda span: (span[0], -(span[1] - span[0])))
@@ -204,13 +294,20 @@ def _collect_candidate_spans(text, preserve_english=False, extra_terms=None):
         if start >= last_end:
             selected.append((start, end, text[start:end]))
             last_end = end
+
+    if preserve_english_words:
+        selected = _merge_english_phrases(text, selected)
     return selected
 
 
-def mask_source_spans(text, preserve_english=False, extra_terms=None):
+def mask_source_spans(text, preserve_english=False, extra_terms=None,
+                      preserve_english_words=False):
     """Replace protected spans in Franco input with SPAN_CHAR and return (masked_text, spans)."""
     selected = _collect_candidate_spans(
-        text, preserve_english=preserve_english, extra_terms=extra_terms
+        text,
+        preserve_english=preserve_english,
+        extra_terms=extra_terms,
+        preserve_english_words=preserve_english_words,
     )
     if not selected:
         return text, []
@@ -238,6 +335,9 @@ def _has_clean_boundaries(text, pos, length):
 
 def mask_paired_spans(franco, egyptian, extra_terms=None):
     """Replace candidate spans with SPAN_CHAR in both strings only when identical spans align in order."""
+    if _ASCII_ALNUM_RE.search(egyptian) is None:
+        if not extra_terms or _prepare_terms_matcher(tuple(extra_terms))[2]:
+            return franco, egyptian, []
     candidates = _collect_candidate_spans(franco, preserve_english=True, extra_terms=extra_terms)
     if not candidates:
         return franco, egyptian, []
@@ -303,6 +403,8 @@ def is_clean_training_pair(franco, egyptian):
     """Reject corrupted training targets where Egyptian is pure/mostly Latin noise."""
     if not franco or not egyptian or SPAN_CHAR in franco or SPAN_CHAR in egyptian:
         return False
+    if _LATIN_LETTER_RE.search(egyptian) is None:
+        return True
     eg_ar = len(_ARABIC_LETTER_RE.findall(egyptian))
     eg_la = len(_LATIN_LETTER_RE.findall(egyptian))
     if eg_la > 0 and eg_ar == 0:

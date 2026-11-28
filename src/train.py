@@ -1090,6 +1090,12 @@ def fit_streaming(
     else:
         t0 = time.perf_counter()
         passthrough_terms = mine_passthrough_lexicon(train_path) if use_spans else None
+        if passthrough_terms is not None:
+            _log_line(
+                f"Mined {len(passthrough_terms)} pass-through terms in {time.perf_counter()-t0:.1f}s "
+                f"(RSS={_rss_mb():.0f}MB)",
+                log_path,
+            )
         src_vocab, tgt_vocab, src_word_vocab = build_streaming_vocabs(
             train_path,
             char_min_freq=char_min_freq,

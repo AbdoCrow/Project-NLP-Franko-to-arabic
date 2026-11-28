@@ -213,8 +213,9 @@ def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer
 
 def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
                  src_word_vocab=None, max_steps=None, chunk_chars=180,
-                 use_spans=False, preserve_english=False, extra_terms=None,
-                 beam_size=1, length_penalty=0.8, no_repeat_ngram_size=18):
+                 use_spans=False, preserve_english=False, preserve_english_words=False,
+                 extra_terms=None, beam_size=1, length_penalty=0.8,
+                 no_repeat_ngram_size=18):
     """Transliterate a single- or multi-line Franco string using Franco input only."""
     raw_lines = [normalize_text(line) for line in text.replace(r"\n", "\n").splitlines()]
     raw_lines = [line for line in raw_lines if line]
@@ -225,7 +226,10 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
     for line in raw_lines:
         if use_spans:
             masked_line, line_spans = mask_source_spans(
-                line, preserve_english=preserve_english, extra_terms=extra_terms
+                line,
+                preserve_english=preserve_english,
+                extra_terms=extra_terms,
+                preserve_english_words=preserve_english_words,
             )
         else:
             masked_line, line_spans = line, []
@@ -275,8 +279,9 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
 
 def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
                   src_word_vocab=None, max_steps=None, batch_size=64, chunk_chars=180,
-                  use_spans=False, preserve_english=False, extra_terms=None,
-                  beam_size=1, length_penalty=0.8, no_repeat_ngram_size=18):
+                  use_spans=False, preserve_english=False, preserve_english_words=False,
+                  extra_terms=None, beam_size=1, length_penalty=0.8,
+                  no_repeat_ngram_size=18):
     """Transliterate a list of Franco strings efficiently."""
     if not texts:
         return []
@@ -285,7 +290,8 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
             predict_text(
                 t, model, src_vocab, tgt_vocab, tokenizer_name,
                 src_word_vocab=src_word_vocab, max_steps=max_steps, chunk_chars=chunk_chars,
-                use_spans=use_spans, preserve_english=preserve_english, extra_terms=extra_terms,
+                use_spans=use_spans, preserve_english=preserve_english,
+                preserve_english_words=preserve_english_words, extra_terms=extra_terms,
                 beam_size=beam_size, length_penalty=length_penalty,
                 no_repeat_ngram_size=no_repeat_ngram_size,
             )
@@ -357,7 +363,9 @@ def main():
     parser.add_argument("--length-penalty", type=float, default=0.8)
     parser.add_argument("--no-repeat-ngram", type=int, default=18)
     parser.add_argument("--preserve-english", action="store_true",
-                        help="Interactive demo mode: also protect CLI flags, snake_case, ALL-CAPS, and CamelCase terms")
+                        help="Interactive demo mode: also protect CLI flags, snake_case, kebab-case packages, ALL-CAPS, and CamelCase terms")
+    parser.add_argument("--preserve-english-words", action="store_true",
+                        help="Interactive demo mode: also protect code-switched English words and phrases using the collision-filtered lexicon")
     parser.add_argument("--keep-terms", type=str, default=None,
                         help="Optional comma-separated terms to keep exact (e.g. 'Java,Python,Docker')")
     parser.add_argument("--keep-terms-file", type=Path, default=None,
@@ -379,6 +387,7 @@ def main():
             args.text, model, src_vocab, tgt_vocab, tok_name,
             src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
             use_spans=use_spans, preserve_english=args.preserve_english,
+            preserve_english_words=args.preserve_english_words,
             extra_terms=extra_terms, beam_size=args.beam_size,
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
@@ -405,6 +414,7 @@ def main():
             [row["Franco"] for row in rows], model, src_vocab, tgt_vocab, tok_name,
             src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
             use_spans=use_spans, preserve_english=args.preserve_english,
+            preserve_english_words=args.preserve_english_words,
             extra_terms=extra_terms, beam_size=args.beam_size,
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
@@ -450,6 +460,7 @@ def main():
             line, model, src_vocab, tgt_vocab, tok_name,
             src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
             use_spans=use_spans, preserve_english=args.preserve_english,
+            preserve_english_words=args.preserve_english_words,
             extra_terms=extra_terms, beam_size=args.beam_size,
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,

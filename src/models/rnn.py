@@ -270,17 +270,6 @@ class Seq2Seq(nn.Module):
                     banned.append(tok)
         return banned
 
-    def _slice_state(self, batch_state, batch_idx, repeat):
-        if self.decoder.cell_type == "lstm":
-            return [
-                (
-                    h[batch_idx:batch_idx + 1].expand(repeat, -1).contiguous(),
-                    c[batch_idx:batch_idx + 1].expand(repeat, -1).contiguous(),
-                )
-                for h, c in batch_state
-            ]
-        return [s[batch_idx:batch_idx + 1].expand(repeat, -1).contiguous() for s in batch_state]
-
     def _gather_state(self, state, parent_indices):
         if self.decoder.cell_type == "lstm":
             return [
@@ -298,110 +287,151 @@ class Seq2Seq(nn.Module):
         batch_size = encoder_outputs.size(0)
         device = encoder_outputs.device
         vocab_size = self.decoder.vocab_size
-        best_sequences = []
-        hit_limits = []
+        neg_inf = float("-inf")
 
-        for b in range(batch_size):
-            enc_out_1 = encoder_outputs[b:b + 1]
-            keys_1 = enc_keys_T[b:b + 1]
-            pad_1 = src_pad_mask[b:b + 1]
+        # Step 0 batched over [B] so each item's initial top-K beams start from distinct tokens.
+        tok0 = torch.full((batch_size,), BOS_ID, dtype=torch.long, device=device)
+        feat0, state0, _ = self.decoder.step_with_repr(
+            self.decoder._embed_step(tok0), batch_state, encoder_outputs, enc_keys_T, src_pad_mask
+        )
+        log_probs0 = F.log_softmax(self.decoder.output_proj(feat0), dim=-1)
+        log_probs0[:, [PAD_ID, BOS_ID, UNK_ID]] = neg_inf
+        top_scores0, top_ids0 = torch.topk(log_probs0, beam_size, dim=-1)
 
-            # Step 0 with batch=1 so the initial top-k beams are distinct tokens.
-            tok0 = torch.full((1,), BOS_ID, dtype=torch.long, device=device)
-            state0 = self._slice_state(batch_state, b, 1)
-            feat0, state0, _ = self.decoder.step_with_repr(
-                self.decoder._embed_step(tok0), state0, enc_out_1, keys_1, pad_1
-            )
-            log_probs0 = F.log_softmax(self.decoder.output_proj(feat0), dim=-1)[0]
-            log_probs0[[PAD_ID, BOS_ID, UNK_ID]] = float("-inf")
-            top_scores, top_ids = torch.topk(log_probs0, beam_size)
+        completed = [[] for _ in range(batch_size)]
+        fallback_best = [None] * batch_size
+        live_indices = []
+        active_seqs = []
+        live_scores = []
 
-            completed = []
-            active_seqs = []
-            active_scores = []
-            for score_val, tok_val in zip(top_scores.tolist(), top_ids.tolist()):
+        for b, (scores_row, ids_row) in enumerate(zip(top_scores0.tolist(), top_ids0.tolist())):
+            seqs_b, scores_b = [], []
+            for score_val, tok_val in zip(scores_row, ids_row):
                 if tok_val == EOS_ID:
-                    norm = self._length_norm(score_val, 1, length_penalty)
-                    completed.append((norm, [EOS_ID]))
+                    completed[b].append((self._length_norm(score_val, 1, length_penalty), [EOS_ID]))
                 else:
-                    active_seqs.append([tok_val])
-                    active_scores.append(score_val)
-
-            if not active_seqs or (max_steps == 1):
-                if completed:
-                    completed.sort(key=lambda item: item[0], reverse=True)
-                    best_sequences.append(completed[0][1])
-                    hit_limits.append(False)
-                else:
-                    best_sequences.append(active_seqs[0])
-                    hit_limits.append(True)
+                    seqs_b.append([tok_val])
+                    scores_b.append(score_val)
+            if not seqs_b or max_steps == 1:
+                if not completed[b]:
+                    fallback_best[b] = seqs_b[0]
                 continue
+            live_indices.append(b)
+            pad_slots = beam_size - len(seqs_b)
+            active_seqs.append(seqs_b + [None] * pad_slots)
+            live_scores.append(scores_b + [neg_inf] * pad_slots)
 
-            num_active = len(active_seqs)
-            state = self._gather_state(
-                state0, torch.zeros(num_active, dtype=torch.long, device=device)
-            )
-            enc_out_b = enc_out_1.expand(num_active, -1, -1)
-            keys_b = keys_1.expand(num_active, -1, -1)
-            pad_b = pad_1.expand(num_active, -1)
+        if live_indices:
+            live_t = torch.tensor(live_indices, dtype=torch.long, device=device)
+            repeat_idx = live_t.repeat_interleave(beam_size)
+            state = self._gather_state(state0, repeat_idx)
+            enc_out = encoder_outputs.index_select(0, repeat_idx)
+            keys = enc_keys_T.index_select(0, repeat_idx)
+            pad_mask = src_pad_mask.index_select(0, repeat_idx)
+            beam_scores = torch.tensor(live_scores, dtype=log_probs0.dtype, device=device)
+            top_k = min(beam_size * 2, beam_size * vocab_size)
 
-            for _ in range(1, max_steps):
-                current = torch.tensor([seq[-1] for seq in active_seqs], dtype=torch.long, device=device)
+            for step in range(1, max_steps):
+                num_live = len(live_indices)
+                current = torch.tensor(
+                    [seq[-1] if seq is not None else PAD_ID for seqs_b in active_seqs for seq in seqs_b],
+                    dtype=torch.long,
+                    device=device,
+                )
                 feat, state, _ = self.decoder.step_with_repr(
-                    self.decoder._embed_step(current), state, enc_out_b, keys_b, pad_b
+                    self.decoder._embed_step(current), state, enc_out, keys, pad_mask
                 )
                 step_log_probs = F.log_softmax(self.decoder.output_proj(feat), dim=-1)
-                step_log_probs[:, [PAD_ID, BOS_ID, UNK_ID]] = float("-inf")
+                step_log_probs[:, [PAD_ID, BOS_ID, UNK_ID]] = neg_inf
 
-                if no_repeat_ngram_size > 1:
-                    for row_idx, seq in enumerate(active_seqs):
-                        banned = self._banned_next_tokens(seq, no_repeat_ngram_size)
-                        if banned:
-                            step_log_probs[row_idx, banned] = float("-inf")
+                if no_repeat_ngram_size > 1 and step >= no_repeat_ngram_size - 1:
+                    ban_rows, ban_toks = [], []
+                    for i, seqs_b in enumerate(active_seqs):
+                        for k_idx, seq in enumerate(seqs_b):
+                            if seq is None:
+                                continue
+                            banned = self._banned_next_tokens(seq, no_repeat_ngram_size)
+                            if banned:
+                                row_id = i * beam_size + k_idx
+                                ban_rows.extend([row_id] * len(banned))
+                                ban_toks.extend(banned)
+                    if ban_rows:
+                        step_log_probs[ban_rows, ban_toks] = neg_inf
 
-                base_scores = torch.tensor(active_scores, dtype=step_log_probs.dtype, device=device).unsqueeze(1)
-                candidate_scores = (base_scores + step_log_probs).reshape(-1)
-                k = min(beam_size * 2, candidate_scores.numel())
-                top_vals, top_flat_idx = torch.topk(candidate_scores, k)
+                cand_scores = (
+                    beam_scores.unsqueeze(-1) + step_log_probs.view(num_live, beam_size, vocab_size)
+                ).view(num_live, beam_size * vocab_size)
+                top_vals, top_flat = torch.topk(cand_scores, top_k, dim=-1)
 
-                next_seqs = []
-                next_scores = []
-                parent_indices = []
-                for score_val, flat_idx in zip(top_vals.tolist(), top_flat_idx.tolist()):
-                    beam_idx = flat_idx // vocab_size
-                    tok_id = flat_idx % vocab_size
-                    new_seq = [*active_seqs[beam_idx], tok_id]
-                    if tok_id == EOS_ID:
-                        norm = self._length_norm(score_val, len(new_seq), length_penalty)
-                        completed.append((norm, new_seq))
-                    elif len(next_seqs) < beam_size:
-                        next_seqs.append(new_seq)
-                        next_scores.append(score_val)
-                        parent_indices.append(beam_idx)
+                new_live_indices = []
+                new_active_seqs = []
+                new_beam_scores = []
+                gather_parents = []
 
-                if not next_seqs:
+                for i, (orig_b, vals_row, flats_row) in enumerate(
+                    zip(live_indices, top_vals.tolist(), top_flat.tolist())
+                ):
+                    next_seqs_b, next_scores_b, next_parents_b = [], [], []
+                    for score_val, flat_idx in zip(vals_row, flats_row):
+                        if score_val == neg_inf:
+                            break
+                        beam_idx = flat_idx // vocab_size
+                        tok_id = flat_idx % vocab_size
+                        new_seq = [*active_seqs[i][beam_idx], tok_id]
+                        if tok_id == EOS_ID:
+                            norm = self._length_norm(score_val, len(new_seq), length_penalty)
+                            completed[orig_b].append((norm, new_seq))
+                        elif len(next_seqs_b) < beam_size:
+                            next_seqs_b.append(new_seq)
+                            next_scores_b.append(score_val)
+                            next_parents_b.append(i * beam_size + beam_idx)
+
+                    if not next_seqs_b:
+                        if not completed[orig_b]:
+                            fallback_best[orig_b] = active_seqs[i][0]
+                        continue
+
+                    done = step == max_steps - 1
+                    if not done and len(completed[orig_b]) >= beam_size:
+                        best_done = max(item[0] for item in completed[orig_b])
+                        max_possible = self._length_norm(next_scores_b[0], max_steps, length_penalty)
+                        if best_done >= max_possible:
+                            done = True
+
+                    if done:
+                        fallback_best[orig_b] = next_seqs_b[0]
+                        continue
+
+                    pad_slots = beam_size - len(next_seqs_b)
+                    new_live_indices.append(orig_b)
+                    new_active_seqs.append(next_seqs_b + [None] * pad_slots)
+                    new_beam_scores.append(next_scores_b + [neg_inf] * pad_slots)
+                    gather_parents.extend(next_parents_b + [next_parents_b[0]] * pad_slots)
+
+                if not new_live_indices:
                     break
-                active_seqs = next_seqs
-                active_scores = next_scores
-                if len(completed) >= beam_size:
-                    best_done = max(item[0] for item in completed)
-                    max_possible_active = self._length_norm(active_scores[0], max_steps, length_penalty)
-                    if best_done >= max_possible_active:
-                        break
-                idx_tensor = torch.tensor(parent_indices, dtype=torch.long, device=device)
-                state = self._gather_state(state, idx_tensor)
-                if len(active_seqs) != enc_out_b.size(0):
-                    n_cur = len(active_seqs)
-                    enc_out_b = enc_out_1.expand(n_cur, -1, -1)
-                    keys_b = keys_1.expand(n_cur, -1, -1)
-                    pad_b = pad_1.expand(n_cur, -1)
 
-            if completed:
-                completed.sort(key=lambda item: item[0], reverse=True)
-                best_sequences.append(completed[0][1])
+                gather_t = torch.tensor(gather_parents, dtype=torch.long, device=device)
+                state = self._gather_state(state, gather_t)
+                if len(new_live_indices) != num_live:
+                    new_live_t = torch.tensor(new_live_indices, dtype=torch.long, device=device)
+                    new_repeat = new_live_t.repeat_interleave(beam_size)
+                    enc_out = encoder_outputs.index_select(0, new_repeat)
+                    keys = enc_keys_T.index_select(0, new_repeat)
+                    pad_mask = src_pad_mask.index_select(0, new_repeat)
+                beam_scores = torch.tensor(new_beam_scores, dtype=step_log_probs.dtype, device=device)
+                live_indices = new_live_indices
+                active_seqs = new_active_seqs
+
+        best_sequences = []
+        hit_limits = []
+        for b in range(batch_size):
+            if completed[b]:
+                completed[b].sort(key=lambda item: item[0], reverse=True)
+                best_sequences.append(completed[b][0][1])
                 hit_limits.append(False)
             else:
-                best_sequences.append(active_seqs[0])
+                best_sequences.append(fallback_best[b])
                 hit_limits.append(True)
 
         max_len = max(len(seq) for seq in best_sequences)

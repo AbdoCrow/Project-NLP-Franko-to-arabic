@@ -87,6 +87,49 @@ class DecodingUnitTests(unittest.TestCase):
         self.assertFalse(result["span_mismatch"])
         self.assertIn("CER", result["text"])
 
+    def test_batched_beam_matches_single_item_beam_for_gru_and_lstm(self):
+        for cell_type in ("gru", "lstm"):
+            with self.subTest(cell_type=cell_type):
+                torch.manual_seed(7)
+                model = Seq2Seq(
+                    src_vocab_size=24,
+                    tgt_vocab_size=24,
+                    cell_type=cell_type,
+                    embedding_dim=12,
+                    hidden_dim=16,
+                    num_layers=2,
+                    dropout=0.0,
+                )
+                model.eval()
+                src = torch.tensor(
+                    [
+                        [4, 5, 6, EOS_ID, PAD_ID, PAD_ID, PAD_ID],
+                        [7, 8, 9, 10, 11, 12, EOS_ID],
+                        [13, 14, 15, 16, EOS_ID, PAD_ID, PAD_ID],
+                        [17, 18, EOS_ID, PAD_ID, PAD_ID, PAD_ID, PAD_ID],
+                    ],
+                    dtype=torch.long,
+                )
+                lengths = torch.tensor([4, 7, 5, 3], dtype=torch.long)
+
+                batch_out, batch_caps = model.generate(
+                    src, lengths, max_steps=15, beam_size=4, length_penalty=0.8, no_repeat_ngram_size=3
+                )
+                for idx in range(src.size(0)):
+                    item_len = lengths[idx:idx + 1]
+                    single_out, single_cap = model.generate(
+                        src[idx:idx + 1, :int(item_len.item())],
+                        item_len,
+                        max_steps=15,
+                        beam_size=4,
+                        length_penalty=0.8,
+                        no_repeat_ngram_size=3,
+                    )
+                    b_seq = [t for t in batch_out[idx].tolist() if t != PAD_ID]
+                    s_seq = [t for t in single_out[0].tolist() if t != PAD_ID]
+                    self.assertEqual(b_seq, s_seq)
+                    self.assertEqual(bool(batch_caps[idx]), bool(single_cap[0]))
+
 
 @unittest.skipUnless(
     CHECKPOINT_PATH.exists() and EXTRA_TEST_V2_PATH.exists(),

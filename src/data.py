@@ -17,7 +17,11 @@ DATASET = ROOT / "dataset.csv"
 DATA_DIR = ROOT / "data"
 SPLIT = DATA_DIR / "split.json"
 COLUMNS = ("ID", "Franco", "Egyptian")
-NORMALIZATION = "NFC, literal newline escapes, whitespace"
+LEGACY_NORMALIZATION = "NFC, literal newline escapes, whitespace"
+NORMALIZATION = (
+    "NFC, compat forms, strip invisibles, Arabic lookalikes, "
+    "literal newline escapes, whitespace, case-insensitive hash"
+)
 SEED = 42
 DEV_RATIO = 0.1
 PUNCTUATION = re.compile("[" + re.escape(string.punctuation + "،؛؟«»…") + "]")
@@ -60,7 +64,7 @@ def get_pairs(ids, path=DATASET):
 
 
 def _source_hash(source, seed):
-    return hashlib.sha256(f"{seed}\0{source}".encode("utf-8")).digest()
+    return hashlib.sha256(f"{seed}\0{source.lower()}".encode("utf-8")).digest()
 
 
 def _fold(source_hash, dev_ratio):
@@ -76,8 +80,11 @@ def load_split(path=DATASET, split_path=SPLIT, seed=SEED, dev_ratio=DEV_RATIO):
     fingerprint = file_hash(path)
     if split_path.exists():
         saved = json.loads(split_path.read_text(encoding="utf-8"))
-        settings = (saved["dataset_sha256"], saved["seed"], saved["dev_ratio"], saved["normalization"])
-        if settings != (fingerprint, seed, dev_ratio, NORMALIZATION):
+        base = (saved["dataset_sha256"], saved["seed"], saved["dev_ratio"])
+        if base != (fingerprint, seed, dev_ratio) or saved["normalization"] not in (
+            NORMALIZATION,
+            LEGACY_NORMALIZATION,
+        ):
             raise ValueError("Saved split does not match this dataset/settings")
         return saved
 
@@ -185,9 +192,14 @@ def _export_split(path, split, staging, example_unit):
                 continue
 
             source_hash = _source_hash(source, split["seed"])
-            fold = _fold(source_hash, split["dev_ratio"])
-            if assignments.get(example_id) != fold:
-                raise ValueError(f"Saved split has an unexpected assignment for ID {example_id}")
+            if split["normalization"] == LEGACY_NORMALIZATION:
+                fold = assignments.get(example_id)
+                if fold not in ("train", "dev"):
+                    raise ValueError(f"Saved split has an unexpected assignment for ID {example_id}")
+            else:
+                fold = _fold(source_hash, split["dev_ratio"])
+                if assignments.get(example_id) != fold:
+                    raise ValueError(f"Saved split has an unexpected assignment for ID {example_id}")
             writers[fold].writerow((example_id, source, target))
             counts[fold] += 1
             if fold == "dev":

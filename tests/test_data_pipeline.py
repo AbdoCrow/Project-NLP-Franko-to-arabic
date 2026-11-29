@@ -10,12 +10,21 @@ from tempfile import TemporaryDirectory
 from src.data import LEGACY_NORMALIZATION, load_split, prepare_data
 from src.evaluate import evaluate_predictions, evaluate_slices
 from src.examples import aligned_pairs, example_writer, iter_examples, write_record_examples
-from src.preprocessing import normalize_arabic_orthography, normalize_text
+from src.preprocessing import clean_dataset_pair, normalize_arabic_orthography, normalize_text
 from src.spans import SPAN_CHAR
 from src.train import prepare_full_splits, prepare_splits, verify_splits_disjoint
 
 
 class NormalizationTests(unittest.TestCase):
+    def test_clean_dataset_pair_preserves_text_punctuation_and_franco_digits(self):
+        source, target, cases, rejection = clean_dataset_pair(
+            "3amel😂eh 2026 #1 ©‼ ⁉️", "عامل إيه 2026 #1 ©‼ ⁉️",
+        )
+        self.assertEqual(source, "3amel eh 2026 #1 ©‼")
+        self.assertEqual(target, "عامل إيه ٢٠٢٦ #١ ©‼")
+        self.assertIn("emoji_in_franco", cases)
+        self.assertFalse(rejection)
+
     def test_normalize_text_strips_invisibles_and_normalizes_compat_forms(self):
         raw = f"\u202B\uFEFFﬁle \uFEFB \u06CC\u06A9\u06C1 \u0671 جد\u064Bا m² {SPAN_CHAR}\u200F\\n  El-3alam  "
         cleaned = normalize_text(raw)
@@ -125,6 +134,52 @@ class DataAndSplitPipelineTests(unittest.TestCase):
             (out_legacy / "split.json").write_text(json.dumps(legacy_split), encoding="utf-8")
             legacy_report = prepare_data(csv_path, out_legacy, example_unit="line")
             self.assertEqual(legacy_report["normalization"], LEGACY_NORMALIZATION)
+
+    def test_course_noise_rules_apply_to_csv_and_token_exports(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "pairs.csv"
+            first_pair = ("ana 3ayez 12/5/2026 👩‍👩‍👦?", "أنا عايز 12/5/2026 🇪🇬؟")
+            rows = [
+                (
+                    "1",
+                    "\n".join([first_pair[0], "felدرس", "el link", "5️⃣", "3ashan 7aga"]),
+                    "\n".join([first_pair[1], "في الدرس", "افتح URL", "٥", "عشان حاجة"]),
+                ),
+                ("2", "ana 3ayez 12/5/2026?", "أنا عايز 12/5/2026؟"),
+                ("3", "3awz\nكلمة", "عايز كلمة"),
+                ("4", "2asdak 7aga", "قصدك حاجة"),
+            ]
+            rows += [(str(i), f"ra2am {i}", f"رقم {i}") for i in range(5, 60)]
+            self._write_csv(csv_path, rows)
+            output_dir = root / "prepared"
+            report = prepare_data(csv_path, output_dir)
+
+            records = []
+            csv_rows = {}
+            fold_sources = []
+            for fold in ("train", "dev"):
+                fold_records = list(iter_examples(output_dir / f"{fold}.examples.jsonl.gz"))
+                records.extend(fold_records)
+                fold_sources.append({tuple(token.lower() for token in row["source"]) for row in fold_records})
+                with (output_dir / f"{fold}.csv").open(encoding="utf-8", newline="") as stream:
+                    csv_rows.update({row["ID"]: row for row in csv.DictReader(stream)})
+
+            self.assertFalse(fold_sources[0] & fold_sources[1])
+            self.assertNotIn("3", csv_rows)
+            self.assertEqual(csv_rows["4"]["Franco"], "2asdak 7aga")
+            self.assertTrue(any("١٢/٥/٢٠٢٦؟" in row["target"] for row in records))
+            self.assertTrue(any("12/5/2026?" in row["source"] for row in records))
+            self.assertIn("3ashan 7aga", csv_rows["1"]["Franco"])
+            self.assertNotIn("درس", csv_rows["1"]["Franco"])
+            self.assertNotIn("URL", csv_rows["1"]["Egyptian"])
+            self.assertNotIn("👩", csv_rows["1"]["Franco"])
+            self.assertNotIn("🇪🇬", csv_rows["1"]["Egyptian"])
+            audit = report["example_audit"]
+            self.assertEqual(audit["rejected_examples"], 4)
+            self.assertEqual(audit["rejection_reasons"]["arabic_letters_in_franco"]["examples"], 2)
+            self.assertEqual(audit["rejection_reasons"]["latin_letters_in_egyptian"]["examples"], 1)
+            self.assertEqual(audit["rejection_reasons"]["blank_after_cleaning"]["examples"], 1)
 
     def test_prepare_full_splits_filters_fallbacks_and_case_overlap(self):
         with TemporaryDirectory() as tmp:

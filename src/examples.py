@@ -3,7 +3,7 @@ import hashlib
 import json
 from contextlib import contextmanager
 
-from src.preprocessing import normalize_text
+from src.preprocessing import clean_dataset_pair, normalize_text
 
 BOS_TOKEN, EOS_TOKEN = "<bos>", "<eos>"
 
@@ -57,26 +57,45 @@ def example_writer(path):
             yield stream
 
 
-def write_record_examples(stream, row, unit, dev_sources, fold):
-    """Record dev sources first. Omit training segments matching a dev source case-insensitively."""
-    written = skipped = 0
+def source_digest(source):
+    return hashlib.sha256(source.lower().encode("utf-8")).digest()
+
+
+def collect_record_examples(row, unit, dev_sources, fold, audit=None):
+    """Clean paired segments before comparing them against held-out source text."""
+    examples, skipped = [], 0
     for part, (source, target, is_fallback) in enumerate(
         _aligned_pairs_with_fallback(row["Franco"], row["Egyptian"], unit), 1
     ):
-        key = hashlib.sha256(source.lower().encode("utf-8")).digest()
+        cleaned_source, cleaned_target, cases, rejection = clean_dataset_pair(source, target)
+        if audit is not None:
+            audit.record(row["ID"], part, source, target, is_fallback, cases, rejection)
+        if rejection:
+            continue
+        key = source_digest(cleaned_source)
         if fold == "dev":
             dev_sources.add(key)
         elif key in dev_sources:
             skipped += 1
             continue
-        example = _example(
-            row["ID"], part, source.split(), target.split(),
+        examples.append(_example(
+            row["ID"], part, cleaned_source.split(), cleaned_target.split(),
             BOS_TOKEN, EOS_TOKEN, fallback=is_fallback,
-        )
+        ))
+    return examples, skipped
+
+
+def write_examples(stream, examples):
+    for example in examples:
         line = json.dumps(example, ensure_ascii=False, separators=(",", ":"))
         stream.write((line + "\n").encode("utf-8"))
-        written += 1
-    return written, skipped
+
+
+def write_record_examples(stream, row, unit, dev_sources, fold):
+    """Write sanitized examples, keeping the original count-and-overlap interface."""
+    examples, skipped = collect_record_examples(row, unit, dev_sources, fold)
+    write_examples(stream, examples)
+    return len(examples), skipped
 
 
 def iter_examples(path):
@@ -93,4 +112,4 @@ def iter_encoded_examples(path, encode_source, encode_target, *, bos_id, eos_id)
         source = " ".join(row["source"][:-1])
         target = " ".join(row["target"][1:-1])
         yield _example(row["ID"], row["part"], encode_source(source), encode_target(target),
-                       bos_id, eos_id)
+                       bos_id, eos_id, fallback=row.get("fallback", False))

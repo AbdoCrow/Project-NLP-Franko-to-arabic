@@ -9,7 +9,8 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from src.examples import example_writer, write_record_examples
+from src.data_audit import ExampleAudit
+from src.examples import collect_record_examples, example_writer, source_digest, write_examples
 from src.preprocessing import normalize_text
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,8 +159,11 @@ def _audit_text(stats, raw, cleaned):
 
 def _export_split(path, split, staging, example_unit):
     assignments = split["assignments"]
-    counts = Counter(train=0, dev=0)
+    legacy = split["normalization"] == LEGACY_NORMALIZATION
+    assigned_counts = Counter(train=0, dev=0)
+    row_counts = Counter(train=0, dev=0)
     example_counts = Counter(train=0, dev=0)
+    audit = ExampleAudit()
     dev_sources = set()
     overlapping_train_examples = 0
     cleaned_stats = {column: Counter() for column in COLUMNS[1:]}
@@ -171,6 +175,7 @@ def _export_split(path, split, staging, example_unit):
     with (
         (staging / "train.csv").open("w", encoding="utf-8", newline="") as train,
         (staging / "dev.csv").open("w", encoding="utf-8", newline="") as dev,
+        example_writer(staging / "train.examples.jsonl.gz") as train_examples,
         example_writer(staging / "dev.examples.jsonl.gz") as dev_examples,
     ):
         writers = {
@@ -179,6 +184,28 @@ def _export_split(path, split, staging, example_unit):
         }
         for writer in writers.values():
             writer.writerow(COLUMNS)
+        example_streams = {"train": train_examples, "dev": dev_examples}
+
+        def export_row(row, fold):
+            nonlocal overlapping_train_examples
+            examples, skipped = collect_record_examples(row, example_unit, dev_sources, fold, audit)
+            overlapping_train_examples += skipped
+            if not examples:
+                return
+            source = " ".join(" ".join(example["source"][:-1]) for example in examples)
+            target = " ".join(" ".join(example["target"][1:-1]) for example in examples)
+            # Cleaning can also make different complete records share the same source.
+            row_key = source_digest(source)
+            if fold == "dev":
+                dev_sources.add(row_key)
+            elif row_key in dev_sources:
+                overlapping_train_examples += len(examples)
+                return
+            writers[fold].writerow((row["ID"], source, target))
+            write_examples(example_streams[fold], examples)
+            row_counts[fold] += 1
+            example_counts[fold] += len(examples)
+
         for row in iter_pairs(path):
             example_id = row["ID"]
             source = normalize_text(row["Franco"])
@@ -187,24 +214,19 @@ def _export_split(path, split, staging, example_unit):
             _audit_text(cleaned_stats["Egyptian"], row["Egyptian"], target)
             source_stats["with_uppercase_latin"] += bool(UPPERCASE.search(source))
             source_stats["with_arabizi_2357"] += bool(ARABIZI_DIGITS.search(source))
-            if not source or not target:
+            blank_pair = not (source and target)
+            excluded_by_split = example_id not in assignments if legacy else blank_pair
+            if excluded_by_split:
                 empty_ids.append(example_id)
                 continue
 
             source_hash = _source_hash(source, split["seed"])
-            if split["normalization"] == LEGACY_NORMALIZATION:
-                fold = assignments.get(example_id)
-                if fold not in ("train", "dev"):
-                    raise ValueError(f"Saved split has an unexpected assignment for ID {example_id}")
-            else:
-                fold = _fold(source_hash, split["dev_ratio"])
-                if assignments.get(example_id) != fold:
-                    raise ValueError(f"Saved split has an unexpected assignment for ID {example_id}")
-            writers[fold].writerow((example_id, source, target))
-            counts[fold] += 1
+            fold = assignments.get(example_id)
+            if fold not in ("train", "dev") or (not legacy and fold != _fold(source_hash, split["dev_ratio"])):
+                raise ValueError(f"Saved split has an unexpected assignment for ID {example_id}")
+            assigned_counts[fold] += 1
             if fold == "dev":
-                written, _ = write_record_examples(dev_examples, row, example_unit, dev_sources, fold)
-                example_counts[fold] += written
+                export_row(row, fold)
 
             target_hash = hashlib.sha256(target.encode("utf-8")).digest()
             first_target = first_targets.get(source_hash)
@@ -218,33 +240,32 @@ def _export_split(path, split, staging, example_unit):
                 else:
                     alternate_targets.add(pair)
 
-    retained = sum(counts.values())
-    if empty_ids != split["empty_ids"] or retained != len(assignments):
-        raise ValueError("Saved split does not account for all course records")
-    if not counts["train"] or not counts["dev"]:
-        raise ValueError("The dataset must produce non-empty training and development sets")
-
-    # Distinct documents can share a line. Finish indexing all dev lines before exporting train.
-    with example_writer(staging / "train.examples.jsonl.gz") as train_examples:
+        if empty_ids != split["empty_ids"] or sum(assigned_counts.values()) != len(assignments):
+            raise ValueError("Saved split does not account for all course records")
+        # Finish indexing all dev examples before filtering training examples.
         for row in iter_pairs(path):
             if assignments.get(row["ID"]) == "train":
-                written, skipped = write_record_examples(train_examples, row, example_unit, dev_sources, "train")
-                example_counts["train"] += written
-                overlapping_train_examples += skipped
-    if not example_counts["train"]:
-        raise ValueError("No training examples remain after excluding development-source overlaps")
+                export_row(row, "train")
+
+    if not example_counts["train"] or not example_counts["dev"]:
+        raise ValueError("Cleaning must leave examples in both training and development")
+    retained = sum(row_counts.values())
+    assigned = sum(assigned_counts.values())
     return {
         "dataset_sha256": split["dataset_sha256"],
         "seed": split["seed"],
         "target_dev_ratio": split["dev_ratio"],
-        "actual_dev_ratio": counts["dev"] / retained,
+        "actual_dev_ratio": row_counts["dev"] / retained,
         "normalization": split["normalization"],
-        "raw_rows": retained + len(empty_ids),
+        "raw_rows": assigned + len(empty_ids),
         "excluded_blank_pairs": len(empty_ids),
-        "split_counts": dict(counts),
+        "assigned_rows": dict(assigned_counts),
+        "split_counts": dict(row_counts),
+        "assigned_rows_without_exported_examples": assigned - retained,
         "example_unit": example_unit,
         "example_counts": dict(example_counts),
         "train_examples_excluded_for_dev_source_overlap": overlapping_train_examples,
+        "example_audit": audit.report(),
         "repeated_normalized_source_rows": repeated_sources,
         "duplicate_normalized_pair_rows": duplicate_pairs,
         "normalized_sources_with_multiple_targets": len({key for key, _ in alternate_targets}),

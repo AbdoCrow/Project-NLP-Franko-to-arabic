@@ -47,6 +47,17 @@ python -m venv --system-site-packages .venv
 .\.venv\Scripts\python.exe -m src.data
 ```
 
+The data export cleans both sides of each aligned example before writing either
+the CSVs or the JSONL files. It removes emoji, converts Western digits to Arabic-Indic
+digits in Egyptian targets, and drops a bilingual example if Franco contains Arabic
+letters or Egyptian contains Latin letters. Other aligned lines in the record can
+still be used. If the line counts differ, cleaning treats the whole record as one
+example. The report includes counts, percentages, and sample snippets for each
+flagged case, plus counts of co-occurring cases and dropped examples.
+
+Regenerate the team exports and the model splits below when switching from
+exports made before these cleaning rules.
+
 2. **Materialize shared disjoint `train.jsonl` / `val.jsonl` / `test.jsonl` files** (100% deterministic for RNN, GRU, LSTM, and Transformer):
 
 ```powershell

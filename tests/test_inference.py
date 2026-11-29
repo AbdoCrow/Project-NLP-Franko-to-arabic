@@ -2,8 +2,10 @@
 
 import csv
 import inspect
+import json
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 from torch import nn
@@ -12,6 +14,7 @@ from src.models.rnn import Seq2Seq
 from src.predict import _is_early_eos, load_model, predict_batch, predict_text
 from src.spans import SPAN_CHAR
 from src.tokenization import BOS_ID, EOS_ID, PAD_ID, UNK_ID
+from src.train import NUM_WORD_TOKEN, fit_streaming
 
 CHECKPOINT_PATH = Path("saved_models/gru_v2_hybrid_384.pt")
 EXTRA_TEST_V2_PATH = Path("extra_test_v2.csv")
@@ -129,6 +132,107 @@ class DecodingUnitTests(unittest.TestCase):
                     s_seq = [t for t in single_out[0].tolist() if t != PAD_ID]
                     self.assertEqual(b_seq, s_seq)
                     self.assertEqual(bool(batch_caps[idx]), bool(single_cap[0]))
+
+    def test_predict_text_and_batch_respect_normalize_franco_flag(self):
+        chars = "abcdefghijklmnopqrstuvwxyzSDTZH0123456789 ',?."
+        src_vocab = {"<pad>": PAD_ID, "<unk>": UNK_ID, "<bos>": BOS_ID, "<eos>": EOS_ID}
+        for ch in chars:
+            src_vocab[ch] = len(src_vocab)
+        src_itos = {idx: ch for ch, idx in src_vocab.items()}
+        tgt_vocab = {"<pad>": PAD_ID, "<unk>": UNK_ID, "<bos>": BOS_ID, "<eos>": EOS_ID, "أ": 4}
+
+        class _RecordingStub(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._dummy = nn.Parameter(torch.zeros(1))
+                self.seen_inputs = []
+
+            def generate(self, source_ids, source_lengths, source_word_ids=None, **kwargs):
+                for seq, length in zip(source_ids.tolist(), source_lengths.tolist()):
+                    decoded = "".join(src_itos.get(tok, "?") for tok in seq[: length - 1])
+                    self.seen_inputs.append(decoded)
+                out = torch.tensor([[4, EOS_ID]] * source_ids.size(0), dtype=torch.long)
+                return out, torch.zeros(source_ids.size(0), dtype=torch.bool)
+
+        stub = _RecordingStub()
+        raw = "Ana wnqS ١٠ Febrayer، 3\u2019er 😊؟"
+        predict_text(raw, stub, src_vocab, tgt_vocab, normalize_franco=True)
+        self.assertEqual(stub.seen_inputs[-1], "ana wnqS 10 febrayer, 3'er ?")
+
+        predict_text("3amel😂eh؟", stub, src_vocab, tgt_vocab, normalize_franco=True)
+        self.assertEqual(stub.seen_inputs[-1], "3amel eh?")
+
+        # Emoji-only input with normalize_franco=True returns empty string cleanly without crashing.
+        empty_res = predict_text("😂😂", stub, src_vocab, tgt_vocab, normalize_franco=True)
+        self.assertEqual(empty_res["text"], "")
+
+        # Batch inference with normalize_franco=True normalizes every item and handles emoji-only rows.
+        batch_res = predict_batch(["Ana 3ayez 😊", "😂😂"], stub, src_vocab, tgt_vocab, normalize_franco=True)
+        self.assertEqual(len(batch_res), 2)
+        self.assertEqual(stub.seen_inputs[-1], "ana 3ayez")
+        self.assertEqual(batch_res[1]["text"], "")
+
+        # Legacy mode (normalize_franco=False) leaves uppercase untouched.
+        predict_text("SDTZH", stub, src_vocab, tgt_vocab, normalize_franco=False)
+        self.assertEqual(stub.seen_inputs[-1], "SDTZH")
+
+    def test_fit_streaming_option_c_smoke_saves_num_token_and_normalize_franco(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_path = root / "train.jsonl"
+            val_path = root / "val.jsonl"
+            best_ckpt = root / "best.pt"
+            latest_ckpt = root / "latest.pt"
+
+            rows = [
+                {"ID": str(i), "part": 1, "Franco": f"ana 3andy {2000 + i} w 7km bokra", "Egyptian": f"أنا عندي {2000 + i} وحكم بكرة"}
+                for i in range(24)
+            ]
+            for path in (train_path, val_path):
+                with path.open("w", encoding="utf-8") as stream:
+                    for row in rows:
+                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            fit_streaming(
+                train_path=train_path,
+                val_path=val_path,
+                test_path=None,
+                shared_test_path=None,
+                checkpoint_path=best_ckpt,
+                latest_path=latest_ckpt,
+                epochs=1,
+                chunk_size=24,
+                eval_every_chunks=1,
+                val_monitor_size=8,
+                batch_size=8,
+                hidden_dim=16,
+                num_layers=1,
+                embedding_dim=8,
+                word_embedding_dim=8,
+                char_min_freq=1,
+                word_min_freq=1,
+                word_max_size=64,
+                use_spans=False,
+                augment_arabizi=True,
+                aug_prob=0.5,
+                max_chunks=1,
+                skip_test_eval=True,
+            )
+
+            for ckpt_path in (best_ckpt, latest_ckpt):
+                model, src_v, tgt_v, tok_name, saved = load_model(ckpt_path, "cpu")
+                self.assertFalse(saved["use_spans"])
+                self.assertTrue(saved["normalize_franco"])
+                self.assertIn(NUM_WORD_TOKEN, saved["src_word_vocab"])
+                pred = predict_text(
+                    "Ana 3andy 99999 bokraaaa 😊",
+                    model, src_v, tgt_v, tok_name,
+                    src_word_vocab=saved["src_word_vocab"],
+                    use_spans=saved["use_spans"],
+                    normalize_franco=saved["normalize_franco"],
+                    beam_size=1,
+                )
+                self.assertIn("text", pred)
 
 
 @unittest.skipUnless(

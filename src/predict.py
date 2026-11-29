@@ -10,7 +10,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from src.evaluate import evaluate_predictions
 from src.models.rnn import Seq2Seq
-from src.preprocessing import normalize_text
+from src.preprocessing import normalize_franco_source, normalize_text, strip_emojis
 from src.spans import SPAN_CHAR, load_keep_terms, mask_source_spans, restore_spans
 from src.tokenization import PAD_ID, decode_ids, encode_text, get_tokenizer, invert_vocab
 from src.train import align_char_word_ids
@@ -211,19 +211,40 @@ def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer
     return decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags
 
 
+def _prepare_inference_line(line, normalize_franco=False):
+    cleaned = normalize_text(line)
+    if not cleaned:
+        return ""
+    if normalize_franco:
+        cleaned = normalize_franco_source(strip_emojis(cleaned))
+    return cleaned
+
+
 def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
                  src_word_vocab=None, max_steps=None, chunk_chars=180,
                  use_spans=False, preserve_english=False, preserve_english_words=False,
                  extra_terms=None, beam_size=1, length_penalty=0.8,
-                 no_repeat_ngram_size=18):
+                 no_repeat_ngram_size=18, normalize_franco=False):
     """Transliterate a single- or multi-line Franco string using Franco input only."""
     raw_lines = [normalize_text(line) for line in text.replace(r"\n", "\n").splitlines()]
     raw_lines = [line for line in raw_lines if line]
     if not raw_lines:
         raise ValueError("Enter non-empty Franco text")
 
+    prepared_lines = [_prepare_inference_line(line, normalize_franco=normalize_franco) for line in raw_lines]
+    if not any(prepared_lines):
+        return {
+            "text": "",
+            "hit_decode_limit": False,
+            "early_eos_detected": False,
+            "span_mismatch": False,
+        }
+
     line_chunk_specs = []
-    for line in raw_lines:
+    for line in prepared_lines:
+        if not line:
+            line_chunk_specs.append(([], []))
+            continue
         if use_spans:
             masked_line, line_spans = mask_source_spans(
                 line,
@@ -266,7 +287,7 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
     offset = 0
     for chunks, _ in line_chunk_specs:
         count = len(chunks)
-        lines_out.append(" ".join(decoded_chunks[offset:offset + count]))
+        lines_out.append(" ".join(decoded_chunks[offset:offset + count]) if count else "")
         offset += count
 
     return {
@@ -281,11 +302,17 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
                   src_word_vocab=None, max_steps=None, batch_size=64, chunk_chars=180,
                   use_spans=False, preserve_english=False, preserve_english_words=False,
                   extra_terms=None, beam_size=1, length_penalty=0.8,
-                  no_repeat_ngram_size=18):
+                  no_repeat_ngram_size=18, normalize_franco=False):
     """Transliterate a list of Franco strings efficiently."""
     if not texts:
         return []
-    if use_spans or any("\n" in t or r"\n" in t or len(normalize_text(t)) > chunk_chars for t in texts):
+    prepared_all = None
+    if not use_spans:
+        prepared_all = [_prepare_inference_line(t, normalize_franco=normalize_franco) for t in texts]
+    if use_spans or any(
+        "\n" in raw or r"\n" in raw or not prep or len(prep) > chunk_chars
+        for raw, prep in zip(texts, prepared_all)
+    ):
         return [
             predict_text(
                 t, model, src_vocab, tgt_vocab, tokenizer_name,
@@ -294,16 +321,15 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
                 preserve_english_words=preserve_english_words, extra_terms=extra_terms,
                 beam_size=beam_size, length_penalty=length_penalty,
                 no_repeat_ngram_size=no_repeat_ngram_size,
+                normalize_franco=normalize_franco,
             )
             for t in texts
         ]
 
     tokenizer = get_tokenizer(tokenizer_name)
     results = []
-    for start in range(0, len(texts), batch_size):
-        cleaned = [normalize_text(t) for t in texts[start:start + batch_size]]
-        if any(not t for t in cleaned):
-            raise ValueError("All inputs to predict_batch must be non-empty")
+    for start in range(0, len(prepared_all), batch_size):
+        cleaned = prepared_all[start:start + batch_size]
         empty_spans = [[] for _ in cleaned]
         decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags = _generate_chunks(
             cleaned,
@@ -376,6 +402,7 @@ def main():
     model, src_vocab, tgt_vocab, tok_name, saved = load_model(args.checkpoint, args.device)
     src_word_vocab = saved.get("src_word_vocab")
     use_spans = saved.get("use_spans", False)
+    normalize_franco = saved.get("normalize_franco", False)
     extra_terms = load_keep_terms(
         keep_terms=args.keep_terms,
         keep_terms_file=args.keep_terms_file,
@@ -391,6 +418,7 @@ def main():
             extra_terms=extra_terms, beam_size=args.beam_size,
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
+            normalize_franco=normalize_franco,
         )
         print("Franco :", args.text)
         print("Arabic :", result["text"])
@@ -418,6 +446,7 @@ def main():
             extra_terms=extra_terms, beam_size=args.beam_size,
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
+            normalize_franco=normalize_franco,
         )
         for row, pred in zip(rows, preds):
             print(
@@ -442,7 +471,8 @@ def main():
 
     print(
         f"Loaded {args.checkpoint} ({saved['config']['cell_type'].upper()}, tok={tok_name}, "
-        f"spans={use_spans}, beam={args.beam_size}, lp={args.length_penalty}) on {args.device}."
+        f"spans={use_spans}, norm_franco={normalize_franco}, beam={args.beam_size}, "
+        f"lp={args.length_penalty}) on {args.device}."
     )
     if args.output is not None:
         print(f"Appending each prediction to {args.output}.")
@@ -464,6 +494,7 @@ def main():
             extra_terms=extra_terms, beam_size=args.beam_size,
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
+            normalize_franco=normalize_franco,
         )
         print("Arabic>", result["text"])
         if result["early_eos_detected"] or result["span_mismatch"]:

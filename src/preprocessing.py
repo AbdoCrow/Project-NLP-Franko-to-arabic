@@ -123,6 +123,11 @@ def _remove_emoji(text):
     return " ".join(cleaned.split()) if count else cleaned, bool(count)
 
 
+def strip_emojis(text):
+    """Remove emoji characters while preserving spacing between adjacent words."""
+    return _remove_emoji(text)[0]
+
+
 def smart_lowercase_franco(text):
     """Lowercase word-initial capitals and ALL-CAPS tokens while preserving mid-word emphatic S/D/T/Z/H."""
     if not any("A" <= ch <= "Z" for ch in text):

@@ -14,7 +14,7 @@ from src.spans import (
     restore_spans,
 )
 from src.tokenization import BOS_ID, CORE_CHAR_SEEDS, EOS_ID, PAD_ID, UNK_ID, is_valid_vocab_char
-from src.train import align_char_word_ids, build_streaming_vocabs
+from src.train import NUM_WORD_TOKEN, _is_numeric_word_token, align_char_word_ids, build_streaming_vocabs
 
 
 class VocabAndAlignmentTests(unittest.TestCase):
@@ -67,6 +67,79 @@ class VocabAndAlignmentTests(unittest.TestCase):
         span_pos = text.index(SPAN_CHAR)
         self.assertEqual(ids[span_pos], 6)
         self.assertEqual(ids[-1], PAD_ID)
+
+    def test_num_word_token_matches_pure_numbers_and_never_arabizi_words(self):
+        for numeric in ("2026", "50%", "12/5/2026", "2018-07-12", "1,000", "3.14", "10:30", "#515", "$43.00", "+200"):
+            self.assertTrue(_is_numeric_word_token(numeric), f"Expected numeric token: {numeric!r}")
+        for non_numeric in (
+            "3", "72", "2", "7", "5", "76", "56",
+            "7km", "3ml", "3nd", "5ms", "7ml", "32l", "23ml", "63m", "2lb", "3yd", "3'er", "el72", "w60", "s1",
+        ):
+            self.assertFalse(_is_numeric_word_token(non_numeric), f"Must NOT treat {non_numeric!r} as <num>")
+
+        with TemporaryDirectory() as tmp:
+            train_path = Path(tmp) / "train.jsonl"
+            rows = [
+                {
+                    "ID": str(i),
+                    "part": 1,
+                    "Franco": f"ana 3andy 7km w 3ml w 3 el-ard w {1000 + i} w 50%",
+                    "Egyptian": f"أنا عندي حكم وعمل وع الأرض و{1000 + i} و٥٠%",
+                }
+                for i in range(40)
+            ]
+            with train_path.open("w", encoding="utf-8") as stream:
+                for row in rows:
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            _, _, word_v = build_streaming_vocabs(
+                train_path, char_min_freq=5, word_min_freq=5, word_max_size=12, use_spans=False
+            )
+            self.assertIn(NUM_WORD_TOKEN, word_v)
+            self.assertIn("7km", word_v)
+            self.assertIn("3ml", word_v)
+            self.assertIn("3", word_v)
+            self.assertNotIn("50%", word_v)
+            # Rare unseen number still resolves to <num>, while Arabizi words keep their own IDs.
+            ids = align_char_word_ids("7km (999999) 3", word_v, add_eos=False)
+            self.assertEqual(ids[:3], [word_v["7km"]] * 3)
+            self.assertEqual(ids[4:12], [word_v[NUM_WORD_TOKEN]] * 8)
+            self.assertEqual(ids[-1], word_v["3"])
+
+        # Legacy checkpoints without <num> in word_vocab preserve original exact lookup.
+        legacy_vocab = {"<pad>": PAD_ID, "<unk>": UNK_ID, "<bos>": BOS_ID, "<eos>": EOS_ID, "2026": 9}
+        self.assertEqual(align_char_word_ids("2026", legacy_vocab, add_eos=False), [9, 9, 9, 9])
+
+    def test_align_char_word_ids_deelongates_oov_words_without_altering_chars(self):
+        word_vocab = {
+            "<pad>": PAD_ID,
+            "<unk>": UNK_ID,
+            "<bos>": BOS_ID,
+            "<eos>": EOS_ID,
+            "bokra": 4,
+            "keteer": 5,
+            "wallahi": 6,
+            "elly": 7,
+            "w": 8,
+            "ii": 9,
+            "ie": 10,
+            "2ed": 11,
+        }
+        text = "BOKRAAAA! keteeeer wallaaaaahi ellly"
+        ids = align_char_word_ids(text, word_vocab, add_eos=True)
+        self.assertEqual(len(ids), len(text) + 1)
+        self.assertEqual(ids[0:9], [4] * 9)       # BOKRAAAA! -> bokra
+        self.assertEqual(ids[10:18], [5] * 8)     # keteeeer -> keteer (preserves double-e)
+        self.assertEqual(ids[19:30], [6] * 11)    # wallaaaaahi -> wallahi (preserves ll)
+        self.assertEqual(ids[31:36], [7] * 5)     # ellly -> elly
+        self.assertEqual(ids[-1], PAD_ID)
+        # Pure repeated-letter acronyms/Roman numerals and short 3->1 false collapses stay UNK.
+        for protected in ("www", "iii", "ieee", "2eddd"):
+            self.assertEqual(
+                align_char_word_ids(protected, word_vocab, add_eos=False),
+                [UNK_ID] * len(protected),
+                f"Must NOT falsely collapse {protected!r}",
+            )
 
 
 class SpanAndLexiconTests(unittest.TestCase):
@@ -269,6 +342,27 @@ class SpanAndLexiconTests(unittest.TestCase):
         self.assertIn("qadema", seen_variants)
         self.assertIn("nazl", seen_variants)
         self.assertIn("khalas", seen_variants)
+
+    def test_augment_franco_generates_elongation_without_corrupting_numbers(self):
+        import random
+        import re
+        from src.spans import augment_franco_for_training
+
+        elongated_hits = 0
+        for seed in range(200):
+            rng = random.Random(seed)
+            out = augment_franco_for_training(
+                "bokra keteer 2026",
+                "بكرة كتير ٢٠٢٦",
+                rng,
+                prob=1.0,
+            )
+            tokens = out.split()
+            self.assertEqual(tokens[-1], "2026")
+            if any(re.search(r"([a-z])\1{2,}", tok) for tok in tokens):
+                elongated_hits += 1
+        self.assertGreater(elongated_hits, 20)
+        self.assertLess(elongated_hits, 120)
 
 
 if __name__ == "__main__":

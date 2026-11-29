@@ -10,7 +10,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from src.data_audit import ExampleAudit
-from src.examples import collect_record_examples, example_writer, source_digest, write_examples
+from src.examples import (
+    DEFAULT_MAX_LINE_CHARS,
+    collect_record_examples,
+    example_writer,
+    source_digest,
+    write_examples,
+)
 from src.preprocessing import normalize_text
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -157,7 +163,7 @@ def _audit_text(stats, raw, cleaned):
     stats["max_cleaned_characters"] = max(stats["max_cleaned_characters"], len(cleaned))
 
 
-def _export_split(path, split, staging, example_unit):
+def _export_split(path, split, staging, example_unit, max_line_chars=DEFAULT_MAX_LINE_CHARS):
     assignments = split["assignments"]
     legacy = split["normalization"] == LEGACY_NORMALIZATION
     assigned_counts = Counter(train=0, dev=0)
@@ -188,7 +194,9 @@ def _export_split(path, split, staging, example_unit):
 
         def export_row(row, fold):
             nonlocal overlapping_train_examples
-            examples, skipped = collect_record_examples(row, example_unit, dev_sources, fold, audit)
+            examples, skipped = collect_record_examples(
+                row, example_unit, dev_sources, fold, audit, max_line_chars=max_line_chars,
+            )
             overlapping_train_examples += skipped
             if not examples:
                 return
@@ -263,6 +271,7 @@ def _export_split(path, split, staging, example_unit):
         "split_counts": dict(row_counts),
         "assigned_rows_without_exported_examples": assigned - retained,
         "example_unit": example_unit,
+        "max_line_chars": max_line_chars,
         "example_counts": dict(example_counts),
         "train_examples_excluded_for_dev_source_overlap": overlapping_train_examples,
         "example_audit": audit.report(),
@@ -276,10 +285,12 @@ def _export_split(path, split, staging, example_unit):
     }
 
 
-def prepare_data(path=DATASET, output_dir=DATA_DIR, *, example_unit="line"):
+def prepare_data(path=DATASET, output_dir=DATA_DIR, *, example_unit="line", max_line_chars=DEFAULT_MAX_LINE_CHARS):
     """Write the whole-row splits, bounded training examples, and dataset audit."""
     if example_unit not in ("line", "row"):
         raise ValueError("example unit must be 'line' or 'row'")
+    if max_line_chars is not None and max_line_chars < 0:
+        raise ValueError("max_line_chars must be non-negative")
     path, output_dir = Path(path), Path(output_dir)
     split_path = output_dir / "split.json"
     outputs = ("train.csv", "dev.csv", "train.examples.jsonl.gz", "dev.examples.jsonl.gz",
@@ -289,7 +300,7 @@ def prepare_data(path=DATASET, output_dir=DATA_DIR, *, example_unit="line"):
     split = load_split(path, split_path)
     with TemporaryDirectory(dir=output_dir) as temp_dir:
         staging = Path(temp_dir)
-        report = _export_split(path, split, staging, example_unit)
+        report = _export_split(path, split, staging, example_unit, max_line_chars=max_line_chars)
         (staging / outputs[-1]).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         for name in outputs:
             (staging / name).replace(output_dir / name)
@@ -302,9 +313,14 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--example-unit", choices=("line", "row"), default="line",
                         help="aligned lines with whole-row fallback (default), or whole CSV rows")
+    parser.add_argument("--max-line-chars", type=int, default=DEFAULT_MAX_LINE_CHARS,
+                        help="sentence-split aligned lines longer than this threshold (0 disables splitting)")
     args = parser.parse_args()
     try:
-        report = prepare_data(args.dataset, args.output_dir, example_unit=args.example_unit)
+        report = prepare_data(
+            args.dataset, args.output_dir,
+            example_unit=args.example_unit, max_line_chars=args.max_line_chars,
+        )
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f"Data preparation failed: {error}\n")
     print(json.dumps(report, indent=2))

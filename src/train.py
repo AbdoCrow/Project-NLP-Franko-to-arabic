@@ -21,7 +21,7 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from src.evaluate import evaluate_predictions, evaluate_slices
-from src.examples import iter_examples
+from src.examples import iter_examples, split_aligned_sentences
 from src.preprocessing import is_valid_length_ratio, normalize_text
 from src.spans import (
     SPAN_CHAR,
@@ -184,6 +184,14 @@ def verify_splits_disjoint(train_path, val_path, test_path):
     return report
 
 
+def _expand_long_row(row, franco, egyptian, max_chars, split_long_lines):
+    """Sub-split aligned non-fallback lines longer than max_chars into aligned sentences."""
+    if split_long_lines and not row.get("fallback") and (len(franco) > max_chars or len(egyptian) > max_chars):
+        pairs = split_aligned_sentences(franco, egyptian, max_chars=max_chars)
+        return pairs, len(pairs) > 1
+    return [(franco, egyptian)], False
+
+
 def prepare_splits(
     train_source="data/train.examples.jsonl.gz",
     dev_source="data/dev.examples.jsonl.gz",
@@ -196,6 +204,7 @@ def prepare_splits(
     min_chars=2,
     min_ratio=0.55,
     max_ratio=1.30,
+    split_long_lines=True,
     seed=42,
 ):
     """Build strictly disjoint train.jsonl, val.jsonl, and untouched test.jsonl files."""
@@ -204,15 +213,20 @@ def prepare_splits(
 
     # 1. Sample untouched test examples strictly from the team's held-out dev file.
     test_rng = random.Random(seed + 2)
-    test_pool, test_scanned, test_eligible = [], 0, 0
+    test_pool, test_scanned, test_eligible, dev_long_lines_split = [], 0, 0, 0
     for row in iter_examples(dev_source):
         test_scanned += 1
         franco = normalize_text(" ".join(row["source"][:-1]))
         egyptian = normalize_text(" ".join(row["target"][1:-1]))
-        if min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars:
-            test_eligible += 1
-            item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
-            _reservoir_add(test_pool, test_eligible, item, test_size, test_rng)
+        pairs, was_split = _expand_long_row(row, franco, egyptian, max_chars, split_long_lines)
+        if was_split:
+            dev_long_lines_split += 1
+        for sub_idx, (fr_seg, eg_seg) in enumerate(pairs, 1):
+            if min_chars <= len(fr_seg) <= max_chars and min_chars <= len(eg_seg) <= max_chars:
+                test_eligible += 1
+                part = f"{row['part']}.{sub_idx}" if was_split else row["part"]
+                item = {"ID": row["ID"], "part": part, "Franco": fr_seg, "Egyptian": eg_seg}
+                _reservoir_add(test_pool, test_eligible, item, test_size, test_rng)
     test_rng.shuffle(test_pool)
     test_sources = {normalize_text(row["Franco"]).lower() for row in test_pool}
 
@@ -223,6 +237,7 @@ def prepare_splits(
     train_pool, val_pool = [], []
     stats = {
         "train_source_scanned": 0,
+        "train_long_lines_split": 0,
         "skipped_test_overlap": 0,
         "skipped_length_bounds": 0,
         "train_skipped_fallback": 0,
@@ -230,6 +245,7 @@ def prepare_splits(
         "train_eligible": 0,
         "val_eligible": 0,
         "dev_source_scanned": test_scanned,
+        "dev_long_lines_split": dev_long_lines_split,
         "test_eligible": test_eligible,
     }
 
@@ -237,26 +253,32 @@ def prepare_splits(
         stats["train_source_scanned"] += 1
         franco = normalize_text(" ".join(row["source"][:-1]))
         egyptian = normalize_text(" ".join(row["target"][1:-1]))
-        if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
-            stats["skipped_length_bounds"] += 1
-            continue
-        if franco.lower() in test_sources:
-            stats["skipped_test_overlap"] += 1
-            continue
+        pairs, was_split = _expand_long_row(row, franco, egyptian, max_chars, split_long_lines)
+        if was_split:
+            stats["train_long_lines_split"] += 1
+        is_val = _is_val_parent(row["ID"], val_parent_ratio, seed)
+        for sub_idx, (fr_seg, eg_seg) in enumerate(pairs, 1):
+            if not (min_chars <= len(fr_seg) <= max_chars and min_chars <= len(eg_seg) <= max_chars):
+                stats["skipped_length_bounds"] += 1
+                continue
+            if fr_seg.lower() in test_sources:
+                stats["skipped_test_overlap"] += 1
+                continue
 
-        item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
-        if _is_val_parent(row["ID"], val_parent_ratio, seed):
-            stats["val_eligible"] += 1
-            _reservoir_add(val_pool, stats["val_eligible"], item, val_size, val_rng)
-        else:
-            if row.get("fallback"):
-                stats["train_skipped_fallback"] += 1
-                continue
-            if not is_valid_length_ratio(franco, egyptian, min_ratio=min_ratio, max_ratio=max_ratio):
-                stats["train_skipped_ratio"] += 1
-                continue
-            stats["train_eligible"] += 1
-            _reservoir_add(train_pool, stats["train_eligible"], item, train_capacity, train_rng)
+            part = f"{row['part']}.{sub_idx}" if was_split else row["part"]
+            item = {"ID": row["ID"], "part": part, "Franco": fr_seg, "Egyptian": eg_seg}
+            if is_val:
+                stats["val_eligible"] += 1
+                _reservoir_add(val_pool, stats["val_eligible"], item, val_size, val_rng)
+            else:
+                if row.get("fallback"):
+                    stats["train_skipped_fallback"] += 1
+                    continue
+                if not is_valid_length_ratio(fr_seg, eg_seg, min_ratio=min_ratio, max_ratio=max_ratio):
+                    stats["train_skipped_ratio"] += 1
+                    continue
+                stats["train_eligible"] += 1
+                _reservoir_add(train_pool, stats["train_eligible"], item, train_capacity, train_rng)
 
     val_rng.shuffle(val_pool)
     train_rng.shuffle(train_pool)
@@ -281,6 +303,7 @@ def prepare_splits(
         "seed": seed,
         "max_chars": max_chars,
         "min_chars": min_chars,
+        "split_long_lines": split_long_lines,
         "train_ratio_filter": [min_ratio, max_ratio],
         "val_parent_ratio": val_parent_ratio,
         "stats": stats,
@@ -306,6 +329,7 @@ def prepare_full_splits(
     min_ratio=0.55,
     max_ratio=1.30,
     num_shuffle_buckets=32,
+    split_long_lines=True,
     seed=42,
 ):
     """Stream all eligible examples into deterministic, disjoint train/val/test JSONL files."""
@@ -317,9 +341,11 @@ def prepare_full_splits(
 
     stats = {
         "dev_source_scanned": 0,
+        "dev_long_lines_split": 0,
         "test_skipped_length_bounds": 0,
         "test_count": 0,
         "train_source_scanned": 0,
+        "train_long_lines_split": 0,
         "skipped_length_bounds": 0,
         "skipped_test_overlap": 0,
         "val_count": 0,
@@ -338,13 +364,19 @@ def prepare_full_splits(
             stats["dev_source_scanned"] += 1
             franco = normalize_text(" ".join(row["source"][:-1]))
             egyptian = normalize_text(" ".join(row["target"][1:-1]))
-            if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
-                stats["test_skipped_length_bounds"] += 1
-                continue
-            test_digests.add(_text_digest(franco))
-            item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
-            test_stream.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
-            stats["test_count"] += 1
+            pairs, was_split = _expand_long_row(row, franco, egyptian, max_chars, split_long_lines)
+            if was_split:
+                stats["dev_long_lines_split"] += 1
+                test_digests.add(_text_digest(franco))
+            for sub_idx, (fr_seg, eg_seg) in enumerate(pairs, 1):
+                if not (min_chars <= len(fr_seg) <= max_chars and min_chars <= len(eg_seg) <= max_chars):
+                    stats["test_skipped_length_bounds"] += 1
+                    continue
+                test_digests.add(_text_digest(fr_seg))
+                part = f"{row['part']}.{sub_idx}" if was_split else row["part"]
+                item = {"ID": row["ID"], "part": part, "Franco": fr_seg, "Egyptian": eg_seg}
+                test_stream.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
+                stats["test_count"] += 1
     test_tmp.replace(test_path)
 
     # Pass 2: partition train.examples.jsonl.gz by parent ID into val.jsonl and 32 shuffle buckets.
@@ -360,33 +392,41 @@ def prepare_full_splits(
                     stats["train_source_scanned"] += 1
                     franco = normalize_text(" ".join(row["source"][:-1]))
                     egyptian = normalize_text(" ".join(row["target"][1:-1]))
-                    if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
-                        stats["skipped_length_bounds"] += 1
-                        continue
-                    digest = _text_digest(franco)
-                    if digest in test_digests:
-                        stats["skipped_test_overlap"] += 1
-                        continue
+                    pairs, was_split = _expand_long_row(row, franco, egyptian, max_chars, split_long_lines)
+                    if was_split:
+                        stats["train_long_lines_split"] += 1
+                    is_val = _is_val_parent(row["ID"], val_parent_ratio, seed)
+                    if was_split and is_val:
+                        val_digests.add(_text_digest(franco))
+                    for sub_idx, (fr_seg, eg_seg) in enumerate(pairs, 1):
+                        if not (min_chars <= len(fr_seg) <= max_chars and min_chars <= len(eg_seg) <= max_chars):
+                            stats["skipped_length_bounds"] += 1
+                            continue
+                        digest = _text_digest(fr_seg)
+                        if digest in test_digests:
+                            stats["skipped_test_overlap"] += 1
+                            continue
 
-                    item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
-                    line_str = json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n"
-                    if _is_val_parent(row["ID"], val_parent_ratio, seed):
-                        val_digests.add(digest)
-                        val_stream.write(line_str)
-                        stats["val_count"] += 1
-                    else:
-                        if row.get("fallback"):
-                            stats["train_skipped_fallback"] += 1
-                            continue
-                        if not is_valid_length_ratio(franco, egyptian, min_ratio=min_ratio, max_ratio=max_ratio):
-                            stats["train_skipped_ratio"] += 1
-                            continue
-                        b_digest = hashlib.sha256(
-                            f"{seed}\0{row['ID']}\0{row['part']}".encode("utf-8")
-                        ).digest()
-                        bucket_idx = int.from_bytes(b_digest[:4], "big") % num_shuffle_buckets
-                        bucket_streams[bucket_idx].write(line_str)
-                        stats["train_candidates"] += 1
+                        part = f"{row['part']}.{sub_idx}" if was_split else row["part"]
+                        item = {"ID": row["ID"], "part": part, "Franco": fr_seg, "Egyptian": eg_seg}
+                        line_str = json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n"
+                        if is_val:
+                            val_digests.add(digest)
+                            val_stream.write(line_str)
+                            stats["val_count"] += 1
+                        else:
+                            if row.get("fallback"):
+                                stats["train_skipped_fallback"] += 1
+                                continue
+                            if not is_valid_length_ratio(fr_seg, eg_seg, min_ratio=min_ratio, max_ratio=max_ratio):
+                                stats["train_skipped_ratio"] += 1
+                                continue
+                            b_digest = hashlib.sha256(
+                                f"{seed}\0{row['ID']}\0{part}".encode("utf-8")
+                            ).digest()
+                            bucket_idx = int.from_bytes(b_digest[:4], "big") % num_shuffle_buckets
+                            bucket_streams[bucket_idx].write(line_str)
+                            stats["train_candidates"] += 1
         finally:
             for stream in bucket_streams:
                 stream.close()
@@ -423,6 +463,7 @@ def prepare_full_splits(
         "full_split": True,
         "max_chars": max_chars,
         "min_chars": min_chars,
+        "split_long_lines": split_long_lines,
         "train_ratio_filter": [min_ratio, max_ratio],
         "val_parent_ratio": val_parent_ratio,
         "num_shuffle_buckets": num_shuffle_buckets,
@@ -1504,6 +1545,8 @@ def main():
     parser.add_argument("--val-size", type=int, default=2000)
     parser.add_argument("--test-size", type=int, default=2000)
     parser.add_argument("--max-chars", type=int, default=300)
+    parser.add_argument("--no-split-long-lines", action="store_true",
+                        help="Disable sentence-splitting recovery for aligned lines longer than --max-chars")
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--train-path", type=Path, default=Path("data/splits_full/train.jsonl"))
     parser.add_argument("--val-path", type=Path, default=Path("data/splits_full/val.jsonl"))
@@ -1542,12 +1585,14 @@ def main():
             val_size=args.val_size,
             test_size=args.test_size,
             max_chars=args.max_chars,
+            split_long_lines=not args.no_split_long_lines,
         )
         print(json.dumps(report, indent=2))
     elif args.prepare_full_splits:
         report = prepare_full_splits(
             output_dir=args.output_dir or Path("data/splits_full"),
             max_chars=args.max_chars,
+            split_long_lines=not args.no_split_long_lines,
         )
         print(json.dumps(report, indent=2))
     elif args.train_full_gru:

@@ -8,8 +8,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from src.data import LEGACY_NORMALIZATION, load_split, prepare_data
+from src.data_audit import ExampleAudit
 from src.evaluate import evaluate_predictions, evaluate_slices
-from src.examples import aligned_pairs, example_writer, iter_examples, write_record_examples
+from src.examples import (
+    aligned_pairs,
+    collect_record_examples,
+    example_writer,
+    iter_examples,
+    split_aligned_sentences,
+    split_sentences,
+    write_record_examples,
+)
 from src.preprocessing import (
     clean_dataset_pair,
     is_valid_length_ratio,
@@ -228,6 +237,112 @@ class AlignmentAndDedupTests(unittest.TestCase):
             self.assertFalse(rows[0].get("fallback", False))
             self.assertTrue(rows[-1].get("fallback", False))
 
+    def test_split_sentences_guards_abbreviations_lists_and_ellipsis(self):
+        self.assertEqual(
+            split_sentences("Dr. Ahmed w Richard M. Nixon ra7o el-ma3rad. w ba3den rg3o."),
+            ["Dr. Ahmed w Richard M. Nixon ra7o el-ma3rad.", "w ba3den rg3o."],
+        )
+        self.assertEqual(
+            split_sentences("أ.د. محمد ود. أحمد راحوا المعرض. وبعدين رجعوا."),
+            ["أ.د. محمد ود. أحمد راحوا المعرض.", "وبعدين رجعوا."],
+        )
+        # Leading list numbers stay attached, while sentences ending in a number still split.
+        self.assertEqual(
+            split_sentences("1. el-2ema raqm 28. 2. bas aham 7aga."),
+            ["1. el-2ema raqm 28.", "2. bas aham 7aga."],
+        )
+        # Closing quote stays attached to sentence 1; standalone punctuation is not split off.
+        self.assertEqual(
+            split_sentences('... howa 2al "ana gay." w mshy.'),
+            ['... howa 2al "ana gay."', "w mshy."],
+        )
+
+    def test_split_aligned_sentences_recovers_long_lines_and_guards_misalignment(self):
+        s1_fr = "ya gama3a elnaharda elahad 26 december 2021 welrayyes talab 7aga mohema gedan men kol elnas."
+        s1_eg = "يا جماعة النهاردة الأحد ٢٦ ديسمبر ٢٠٢١ والرئيس طلب حاجة مهمة جداً من كل الناس."
+        s2_fr = "howa 3ayez el-e3lam yowada7 khareetet el-mashro3at elly eldawla betanfezha 3ashan na3raf kol 7aga."
+        s2_eg = "هو عايز الإعلام يوضح خريطة المشروعات اللي الدولة بتنفذها عشان نعرف كل حاجة."
+        s3_fr = "ya3ny eldawla betestethmar floss ketir fe el-mashro3at di 3ashan tanmeyet elbalad kolaha."
+        s3_eg = "يعني الدولة بتستثمر فلوس كتير في المشاريع دي عشان تنمية البلد كلها."
+        long_fr = f"{s1_fr} {s2_fr} {s3_fr}"
+        long_eg = f"{s1_eg} {s2_eg} {s3_eg}"
+        self.assertGreater(len(long_fr), 250)
+
+        # Short line (<= max_chars) is kept intact.
+        self.assertEqual(split_aligned_sentences(long_fr, long_eg, max_chars=500), [(long_fr, long_eg)])
+
+        # Long line (> max_chars) splits cleanly when counts match and ratios hold.
+        self.assertEqual(
+            split_aligned_sentences(long_fr, long_eg, max_chars=200),
+            [(s1_fr, s1_eg), (s2_fr, s2_eg), (s3_fr, s3_eg)],
+        )
+
+        # Mismatched sentence count stays unsplit.
+        self.assertEqual(
+            split_aligned_sentences(long_fr, f"{s1_eg} {s2_eg}", max_chars=200),
+            [(long_fr, f"{s1_eg} {s2_eg}")],
+        )
+
+        # Coincidental count match with misaligned sub-sentence fails ratio guard and stays unsplit.
+        bad_fr = "ok. " + ("ana btkalem 3an mashro3 kbeer gedan fel qahira w iskandaria " * 4).strip()
+        bad_eg = ("أنا بتكلم عن مشروع كبير جداً في القاهرة وإسكندرية " * 4).strip() + ". تمام"
+        self.assertEqual(
+            split_aligned_sentences(bad_fr, bad_eg, max_chars=150),
+            [(bad_fr, bad_eg)],
+        )
+
+    def test_collect_record_examples_rescues_clean_sentences_and_blocks_subsentence_leakage(self):
+        clean_fr_1 = "el-le2a dah kan 3ashan yetnaso2o ma3 ba3d abl ma yerga3o masr tany."
+        clean_eg_1 = "اللقاء ده كان عشان يتنسقوا مع بعض قبل ما يرجعوا مصر تاني."
+        dirty_fr_2 = "afta7 https://example.com 3ashan teshoof el-video el-gded bta3 el-barnmag."
+        dirty_eg_2 = "افتح https://example.com عشان تشوف الفيديو الجديد بتاع البرنامج."
+        clean_fr_3 = "ya3ny eldawla betestethmar floss ketir fe el-mashro3at di 3ashan tanmeyet elbalad."
+        clean_eg_3 = "يعني الدولة بتستثمر فلوس كتير في المشاريع دي عشان تنمية البلد."
+        para_fr = f"{clean_fr_1} {dirty_fr_2} {clean_fr_3}"
+        para_eg = f"{clean_eg_1} {dirty_eg_2} {clean_eg_3}"
+
+        dev_sources = set()
+        audit = ExampleAudit()
+        dev_examples, dev_skipped = collect_record_examples(
+            {"ID": "10", "Franco": para_fr, "Egyptian": para_eg},
+            unit="line",
+            dev_sources=dev_sources,
+            fold="dev",
+            audit=audit,
+            max_line_chars=120,
+        )
+        # Sentence 2 (URL) rejected; sentences 1 and 3 rescued cleanly with sequential parts.
+        self.assertEqual(dev_skipped, 0)
+        self.assertEqual(len(dev_examples), 2)
+        self.assertEqual([" ".join(ex["source"][:-1]) for ex in dev_examples], [clean_fr_1, clean_fr_3])
+        self.assertIn("long_line_sentence_split", audit.cases)
+
+        # A train row containing one of the split dev sentences OR the joined dev line must be skipped.
+        train_examples, train_skipped = collect_record_examples(
+            {
+                "ID": "11",
+                "Franco": f"{clean_fr_1}\n{clean_fr_1} {clean_fr_3}\nana raye7 el-shoghl delwa2ty.",
+                "Egyptian": f"{clean_eg_1}\n{clean_eg_1} {clean_eg_3}\nأنا رايح الشغل دلوقتي.",
+            },
+            unit="line",
+            dev_sources=dev_sources,
+            fold="train",
+            max_line_chars=500,
+        )
+        self.assertEqual(train_skipped, 2)
+        self.assertEqual(len(train_examples), 1)
+        self.assertEqual(" ".join(train_examples[0]["source"][:-1]), "ana raye7 el-shoghl delwa2ty.")
+
+        # unit="row" never sentence-splits.
+        row_examples, _ = collect_record_examples(
+            {"ID": "12", "Franco": f"{clean_fr_1} {clean_fr_3}", "Egyptian": f"{clean_eg_1} {clean_eg_3}"},
+            unit="row",
+            dev_sources=set(),
+            fold="train",
+            max_line_chars=80,
+        )
+        self.assertEqual(len(row_examples), 1)
+
 
 class DataAndSplitPipelineTests(unittest.TestCase):
     def _write_csv(self, path, rows):
@@ -362,6 +477,69 @@ class DataAndSplitPipelineTests(unittest.TestCase):
                 stream.write(json.dumps({"ID": "9999", "part": 1, "Franco": "SABAH EL KHEIR", "Egyptian": "صباح الخير"}) + "\n")
             with self.assertRaises(AssertionError):
                 verify_splits_disjoint(out_dir / "train.jsonl", out_dir / "val.jsonl", out_dir / "test.jsonl")
+
+    def test_prepare_full_splits_recovers_long_lines_without_leakage(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_gz = root / "train.examples.jsonl.gz"
+            dev_gz = root / "dev.examples.jsonl.gz"
+
+            d1_fr = "ya gama3a elnaharda elahad 26 december welrayyes talab 7aga mohema gedan."
+            d1_eg = "يا جماعة النهاردة الأحد ٢٦ ديسمبر والرئيس طلب حاجة مهمة جداً."
+            d2_fr = "howa 3ayez el-e3lam yowada7 khareetet el-mashro3at elly eldawla betanfezha."
+            d2_eg = "هو عايز الإعلام يوضح خريطة المشروعات اللي الدولة بتنفذها."
+
+            dev_records = [
+                {
+                    "ID": "900",
+                    "part": 1,
+                    "source": [*(f"{d1_fr} {d2_fr}".split()), "<eos>"],
+                    "target": ["<bos>", *(f"{d1_eg} {d2_eg}".split()), "<eos>"],
+                },
+            ]
+            train_records = [
+                # Contains one sub-sentence from the split dev paragraph -> must be excluded.
+                {
+                    "ID": "10",
+                    "part": 1,
+                    "source": [*(d1_fr.split()), "<eos>"],
+                    "target": ["<bos>", *(d1_eg.split()), "<eos>"],
+                },
+            ]
+            for idx in range(20, 70):
+                s_a_fr = f"ana ro7t el-gam3a youm {idx} w shoft kol sa7aby henak fel mo7adra."
+                s_a_eg = f"أنا رحت الجامعة يوم {idx} وشفت كل صحابي هناك في المحاضرة."
+                s_b_fr = f"ba3d keda rg3na el-beit youm {idx} w zakerna lel emte7an sawa."
+                s_b_eg = f"بعد كده رجعنا البيت يوم {idx} وذاكرنا للامتحان سوا."
+                train_records.append({
+                    "ID": str(idx),
+                    "part": 1,
+                    "source": [*(f"{s_a_fr} {s_b_fr}".split()), "<eos>"],
+                    "target": ["<bos>", *(f"{s_a_eg} {s_b_eg}".split()), "<eos>"],
+                })
+
+            for path, recs in ((dev_gz, dev_records), (train_gz, train_records)):
+                with gzip.open(path, "wt", encoding="utf-8") as stream:
+                    for rec in recs:
+                        stream.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+            out_dir = root / "splits_long"
+            report = prepare_full_splits(
+                train_source=train_gz,
+                dev_source=dev_gz,
+                output_dir=out_dir,
+                val_parent_ratio=0.25,
+                max_chars=100,
+                num_shuffle_buckets=4,
+            )
+            self.assertEqual(report["stats"]["dev_long_lines_split"], 1)
+            self.assertEqual(report["stats"]["test_count"], 2)
+            self.assertEqual(report["stats"]["train_long_lines_split"], 50)
+            self.assertEqual(report["stats"]["skipped_test_overlap"], 1)
+            self.assertEqual(report["stats"]["train_count"] + report["stats"]["val_count"], 100)
+            self.assertEqual(report["verification"]["overlaps"]["train_vs_val_franco_texts"], 0)
+            self.assertEqual(report["verification"]["overlaps"]["train_vs_test_franco_texts"], 0)
+            self.assertEqual(report["verification"]["overlaps"]["val_vs_test_franco_texts"], 0)
 
 
 class EvaluationSliceTests(unittest.TestCase):

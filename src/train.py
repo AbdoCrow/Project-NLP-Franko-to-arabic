@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 
 from src.evaluate import evaluate_predictions, evaluate_slices
 from src.examples import iter_examples
-from src.preprocessing import normalize_text
+from src.preprocessing import is_valid_length_ratio, normalize_text
 from src.spans import (
     SPAN_CHAR,
     augment_franco_for_training,
@@ -193,7 +193,7 @@ def prepare_splits(
     test_size=2000,
     val_parent_ratio=0.10,
     max_chars=300,
-    min_chars=3,
+    min_chars=2,
     min_ratio=0.55,
     max_ratio=1.30,
     seed=42,
@@ -252,8 +252,7 @@ def prepare_splits(
             if row.get("fallback"):
                 stats["train_skipped_fallback"] += 1
                 continue
-            ratio = len(egyptian) / max(len(franco), 1)
-            if ratio < min_ratio or ratio > max_ratio:
+            if not is_valid_length_ratio(franco, egyptian, min_ratio=min_ratio, max_ratio=max_ratio):
                 stats["train_skipped_ratio"] += 1
                 continue
             stats["train_eligible"] += 1
@@ -303,7 +302,7 @@ def prepare_full_splits(
     output_dir="data/splits_full",
     val_parent_ratio=0.10,
     max_chars=300,
-    min_chars=3,
+    min_chars=2,
     min_ratio=0.55,
     max_ratio=1.30,
     num_shuffle_buckets=32,
@@ -379,8 +378,7 @@ def prepare_full_splits(
                         if row.get("fallback"):
                             stats["train_skipped_fallback"] += 1
                             continue
-                        ratio = len(egyptian) / max(len(franco), 1)
-                        if ratio < min_ratio or ratio > max_ratio:
+                        if not is_valid_length_ratio(franco, egyptian, min_ratio=min_ratio, max_ratio=max_ratio):
                             stats["train_skipped_ratio"] += 1
                             continue
                         b_digest = hashlib.sha256(

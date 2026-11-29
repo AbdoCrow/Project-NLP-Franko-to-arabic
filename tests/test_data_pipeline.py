@@ -10,7 +10,14 @@ from tempfile import TemporaryDirectory
 from src.data import LEGACY_NORMALIZATION, load_split, prepare_data
 from src.evaluate import evaluate_predictions, evaluate_slices
 from src.examples import aligned_pairs, example_writer, iter_examples, write_record_examples
-from src.preprocessing import clean_dataset_pair, normalize_arabic_orthography, normalize_text
+from src.preprocessing import (
+    clean_dataset_pair,
+    is_valid_length_ratio,
+    normalize_arabic_orthography,
+    normalize_franco_source,
+    normalize_text,
+    smart_lowercase_franco,
+)
 from src.spans import SPAN_CHAR
 from src.train import prepare_full_splits, prepare_splits, verify_splits_disjoint
 
@@ -27,18 +34,127 @@ class NormalizationTests(unittest.TestCase):
 
     def test_clean_dataset_pair_apostrophe_arabizi_and_persian_digits(self):
         source, target, cases, rejection = clean_dataset_pair(
-            "3'er el-7'ara w 2'aseer", "غير الحرارة وقصير",
+            "3'er el-7'ara w 2'aseer w 3nd 3ml 7km el72", "غير الحرارة وقصير وعند عمل حكم الحق",
         )
         self.assertNotIn("source_number_without_target_digits", cases)
         self.assertFalse(rejection)
 
-        _, target_num, cases_num, _ = clean_dataset_pair("ba3d 5 sneen", "بعد خمس سنين")
+        _, target_num, cases_num, rej_num = clean_dataset_pair("ba3d 5 sneen", "بعد خمس سنين")
         self.assertIn("source_number_without_target_digits", cases_num)
+        self.assertIn("number_mismatch", rej_num)
         self.assertEqual(target_num, "بعد خمس سنين")
 
         _, target_persian, _, rej_persian = clean_dataset_pair("ra2am 123", "رقم ۱۲۳")
         self.assertEqual(target_persian, "رقم ١٢٣")
         self.assertFalse(rej_persian)
+
+    def test_clean_dataset_pair_number_consistency_and_noise_filters(self):
+        # Valid numeric edge cases stay accepted.
+        valid_pairs = [
+            ("1/4/2017 w 1,000 w +200", "٠١/٠٤/٢٠١٧ و١٠٠٠ و+٢٠٠"),
+            ("w 60 kaman w w40 w s1. leeh?", "و٦٠ كمان و٤٠ وس١. ليه؟"),
+            ("|Kairnz, Ostralya| :) الـ".replace(" الـ", ""), "|كيرنز، أستراليا| :)"),
+            ("3ala el-tari2", "على الـطريق"),
+        ]
+        for fr, eg in valid_pairs:
+            _, _, _, rej = clean_dataset_pair(fr, eg)
+            self.assertFalse(rej, f"Unexpectedly rejected valid pair: {fr!r} -> {eg!r} ({rej})")
+
+        # Number mismatches (partial and reverse word-to-digit) are rejected.
+        _, _, _, rej_partial = clean_dataset_pair(
+            "towloh 3 kilo w feeh 4 7arat", "طوله ٣ كيلو وفيه أربع حارات",
+        )
+        self.assertIn("number_mismatch", rej_partial)
+
+        _, _, _, rej_reverse = clean_dataset_pair(
+            "hatklf l7ad meya mlyar", "حاتكلف لحد 100 مليار",
+        )
+        self.assertIn("number_mismatch", rej_reverse)
+        self.assertIn("target_digits_without_source_number", rej_reverse)
+
+        # Foreign scripts, dangling Franco URLs, HTML markup, international phones, and U+FFFD are rejected.
+        for fr, eg, expected_reason in [
+            ("elesm elyonany: Λαγωός", "الاسم اليوناني: Λαγωός", "foreign_script_letters"),
+            ("el seeneyya: 生肖", "الصينية: 生肖", "foreign_script_letters"),
+            ("el-taw3eya b-sרטן", "التوعية بسرطان", "foreign_script_letters"),
+            ("Zwr 3la https://www.griefspeaks.org/ lma t7b", "زور عشان تتصل بناس", "url_or_email"),
+            ("el-temthal <hona>.", "التمثال <هنا>.", "html_markup"),
+            ("a &amp; b", "أ &amp; ب", "html_markup"),
+            ("Telefon: +45 26293104", "تليفون: +45 26293104", "phone_number"),
+            ("+201000000000 ksb n2a6", "كسب نقاط", "phone_number"),
+            ("17 yanayer 2022", "١٧ يناير ٢٠\uFFFD22", "replacement_char_corrupted"),
+        ]:
+            _, _, _, rej = clean_dataset_pair(fr, eg)
+            self.assertIn(expected_reason, rej, f"Expected {expected_reason} for {fr!r} -> {eg!r}, got {rej}")
+
+    def test_smart_lowercase_and_franco_normalization(self):
+        self.assertEqual(
+            smart_lowercase_franco("Ana MSH 2ADER 'Salam El-Sisi elQahira El-asnAn"),
+            "ana msh 2ader 'salam el-sisi elqahira el-asnan",
+        )
+        # Mid-word emphatic S/D/T/Z/H are preserved while non-emphatic mid-word capitals are lowercased.
+        self.assertEqual(
+            smart_lowercase_franco("wnqS wal'iDtraab ytTwr nZamk waltwHd 2rD wAyman"),
+            "wnqS wal'iDtraab ytTwr nZamk waltwHd 2rD wayman",
+        )
+        # Arabic digits, punctuation, curly apostrophe/prime, and stray tashkeel/tatweel in Franco are normalized.
+        self.assertEqual(
+            normalize_franco_source("١٠ Febrayer ٢٠١٥، Ezayak؟ lـ 564 marar\u064Ba el3\u2019dam 7\u2032dret؛"),
+            "10 febrayer 2015, ezayak? l 564 marara el3'dam 7'dret;",
+        )
+
+    def test_standalone_arabizi_digits_whitelisted_and_wiki_edit_stripped(self):
+        # Standalone pure-digit Arabizi words pass ONLY when matching Arabic appears in target.
+        for fr, eg in [
+            ("3 el-ard w 3 tool", "ع الأرض وع طول"),
+            ("el'ab3ad: 3: 12, 3: 5", "الأبعاد: ع: ١٢، ع: ٥"),
+            ("film skoot 7 nswr", "فيلم سكوت ح نصور"),
+            ("wygeboo 72 el-nas", "ويجيبوا حق الناس"),
+            ("3andy 5 zay Saad", "وعندي أخ زي سعد"),
+            ("76 el-ketab hena", "حط الكتاب هنا"),
+            ("da 56 tawil", "ده خط طويل"),
+            ("7\u2032dret el derasat", "أظهرت الدراسات"),
+        ]:
+            _, _, _, rej = clean_dataset_pair(fr, eg)
+            self.assertFalse(rej, f"Should keep pure-digit Arabizi pair: {fr!r} -> {eg!r} ({rej})")
+
+        # Same digits used as spelled-out numbers are still rejected.
+        for fr, eg in [
+            ("fe 3 tare2", "فيه تلات طرق"),
+            ("ba3d 7 snyn", "بعد سبع سنين"),
+            ("ba3d 5 sneen", "بعد خمس سنين"),
+        ]:
+            _, _, _, rej = clean_dataset_pair(fr, eg)
+            self.assertIn("number_mismatch", rej)
+
+        # Wikipedia [تعديل | تعديل المصدر] artifacts are stripped without dropping the pair.
+        src, tgt, cases, rej = clean_dataset_pair(
+            "El-maraje3[t3dyl | t3dyl almasdr]:",
+            "المراجع[تعديل | تعديل المصدر]:",
+        )
+        self.assertFalse(rej)
+        self.assertEqual(src, "el-maraje3:")
+        self.assertEqual(tgt, "المراجع:")
+        self.assertIn("wiki_edit_artifact_stripped", cases)
+
+    def test_length_aware_ratio_preserves_short_phrases_and_drops_truncations(self):
+        # Short Egyptian phrases stay valid even outside [0.55, 1.30].
+        for fr, eg in [
+            ("ok", "ماشي"),
+            ("ty", "شكراً"),
+            ("b2s6r", "باختصار"),
+            ("Da amn?", "هل هذا آمن؟"),
+            ("mol5asez", "ملخص"),
+        ]:
+            self.assertTrue(is_valid_length_ratio(fr, eg), f"Expected valid short pair: {fr!r} -> {eg!r}")
+
+        # Severe truncations and misalignments are still rejected.
+        for fr, eg in [
+            ("FDA", "إدارة الأغذية والعقاقير"),
+            ("Ana sha", "أنا شايف إن التعاون بين مصر والبنك الإسلامي للتنمية مهم جداً"),
+            ("this source sentence is very long indeed", "قصير"),
+        ]:
+            self.assertFalse(is_valid_length_ratio(fr, eg), f"Expected invalid ratio: {fr!r} -> {eg!r}")
 
     def test_normalize_text_strips_invisibles_and_normalizes_compat_forms(self):
         raw = f"\u202B\uFEFFﬁle \uFEFB \u06CC\u06A9\u06C1 \u0671 جد\u064Bا m² {SPAN_CHAR}\u200F\\n  El-3alam  "

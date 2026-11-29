@@ -435,7 +435,7 @@ def _drop_one_internal_vowel(token, rng):
     return token[:drop_idx] + token[drop_idx + 1:]
 
 
-def augment_franco_for_training(franco, egyptian, rng, prob=0.20):
+def augment_franco_for_training(franco, egyptian, rng, prob=0.12):
     """Apply lightweight, target-conditioned Arabizi spelling augmentation for training only."""
     if rng.random() > prob:
         return franco
@@ -467,21 +467,21 @@ def augment_franco_for_training(franco, egyptian, rng, prob=0.20):
                     updated = updated.replace("3'", "8")
                 elif "gh" in updated:
                     updated = updated.replace("gh", "8" if rng.random() < 0.5 else "3'")
-            if has_khaa and rng.random() < 0.45:
+            if has_khaa and rng.random() < 0.4:
                 if "kh" in updated:
                     updated = updated.replace("kh", "5")
                 elif "5" in updated:
                     updated = updated.replace("5", "kh")
-            if has_initial_qaf and len(updated) >= 4 and updated.startswith("2") and updated[1] in "aeio" and rng.random() < 0.35:
+            if has_initial_qaf and len(updated) >= 4 and updated.startswith("2") and updated[1] in "aeio" and rng.random() < 0.25:
                 updated = updated[1:]
-            elif has_qaf and rng.random() < 0.3:
+            elif has_qaf and rng.random() < 0.25:
                 if "q" in updated:
                     updated = updated.replace("q", "2")
                 elif "2" in updated:
                     updated = updated.replace("2", "q", 1)
-            if has_alef_qaf and updated.startswith(("a2", "a3")) and len(updated) >= 4 and rng.random() < 0.4:
+            if has_alef_qaf and updated.startswith(("a2", "a3")) and len(updated) >= 4 and rng.random() < 0.35:
                 updated = "2" + updated
-            if len(updated) >= 5 and rng.random() < 0.25:
+            if len(updated) >= 5 and rng.random() < 0.15:
                 updated = _drop_one_internal_vowel(updated, rng)
             out_tokens.append(updated)
         else:

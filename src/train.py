@@ -1035,10 +1035,12 @@ def fit_streaming(
     dropout=0.1,
     seed=42,
     resume=False,
+    init_from=None,
     max_chunks=None,
     log_path=None,
     use_spans=False,
     augment_arabizi=False,
+    aug_prob=0.12,
     skip_test_eval=False,
 ):
     """Stream full-split training in bounded RAM chunks with periodic validation and resume support."""
@@ -1085,6 +1087,32 @@ def fit_streaming(
         _log_line(
             f"Resumed {latest_path} at epoch={start_epoch} after chunk={start_chunk}/{total_chunks} "
             f"(best_val_CER={best_val_cer}, spans={use_spans}, RSS={_rss_mb():.0f}MB)",
+            log_path,
+        )
+    elif init_from is not None:
+        init_path = Path(init_from)
+        if not init_path.exists():
+            raise FileNotFoundError(f"No checkpoint to initialize from: {init_path}")
+        saved = torch.load(init_path, map_location=device, weights_only=True)
+        src_vocab = saved["src_vocab"]
+        tgt_vocab = saved["tgt_vocab"]
+        src_word_vocab = saved["src_word_vocab"]
+        use_spans = saved.get("use_spans", use_spans)
+        passthrough_terms = saved.get("passthrough_terms")
+        model = Seq2Seq(**saved["config"]).to(device)
+        model.load_state_dict(saved["state_dict"])
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = _build_streaming_scheduler(
+            optimizer, scheduler_type, total_steps, warmup_chunks, lr, min_lr
+        )
+        best_val_cer = saved.get("metrics", {}).get("cer")
+        history = list(saved.get("history", []))
+        examples_seen = 0
+        start_epoch, start_chunk = 1, 0
+        _log_line(
+            f"Initialized weights/vocabs from {init_path} with fresh AdamW(lr={lr}, wd={weight_decay}) "
+            f"(prior_best_CER={best_val_cer}, spans={use_spans}, "
+            f"passthrough={len(passthrough_terms) if passthrough_terms else 0}, RSS={_rss_mb():.0f}MB)",
             log_path,
         )
     else:
@@ -1177,7 +1205,7 @@ def fit_streaming(
                         continue
                     fr_m, eg_m, _ = mask_paired_spans(fr, eg, extra_terms=passthrough_terms)
                     if augment_arabizi:
-                        fr_m = augment_franco_for_training(fr_m, eg_m, aug_rng, prob=0.20)
+                        fr_m = augment_franco_for_training(fr_m, eg_m, aug_rng, prob=aug_prob)
                     prepared.append({
                         "ID": row["ID"],
                         "part": row["part"],
@@ -1260,9 +1288,9 @@ def fit_streaming(
                 history.append(entry)
                 _log_line(
                     f"  -> EVAL E{epoch} C{chunk_num}: val_loss={val_loss:.4f} | "
-                    f"val_CER={val_metrics['cer']:.4f} | val_WER={val_metrics['wer']:.4f} | "
-                    f"exact={val_metrics['exact_match']:.2%} | EOS={val_metrics['eos_rate']:.1%}"
-                    f"{span_str} | lr={entry['lr']:.6f}",
+                    f"val_CER={val_metrics['cer']:.4f} | ortho_CER={val_metrics['ortho_cer']:.4f} | "
+                    f"val_WER={val_metrics['wer']:.4f} | exact={val_metrics['exact_match']:.2%} | "
+                    f"EOS={val_metrics['eos_rate']:.1%}{span_str} | lr={entry['lr']:.6f}",
                     log_path,
                 )
 
@@ -1500,8 +1528,11 @@ def main():
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--use-spans", action="store_true")
     parser.add_argument("--augment-arabizi", action="store_true")
+    parser.add_argument("--aug-prob", type=float, default=0.12)
     parser.add_argument("--skip-test-eval", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--init-from", type=Path, default=None,
+                        help="Initialize model weights and vocabs from a checkpoint with a fresh optimizer/schedule")
     parser.add_argument("--max-chunks", type=int, default=None)
     parser.add_argument("--log-file", type=Path, default=None)
     args = parser.parse_args()
@@ -1544,8 +1575,10 @@ def main():
             dropout=args.dropout,
             use_spans=args.use_spans,
             augment_arabizi=args.augment_arabizi,
+            aug_prob=args.aug_prob,
             skip_test_eval=args.skip_test_eval,
             resume=args.resume,
+            init_from=args.init_from,
             max_chunks=args.max_chunks,
             log_path=args.log_file,
         )

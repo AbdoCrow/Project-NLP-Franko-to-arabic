@@ -36,10 +36,10 @@ _EMOJI = regex.compile(
 )
 _ASCII_DIGITS = re.compile(r"[0-9]")
 _ARABIC_INDIC_DIGITS = re.compile(r"[\u0660-\u0669\u06F0-\u06F9]")
-_STANDALONE_NUMBER = regex.compile(r"(?<![\p{L}\p{N}])\p{Nd}+(?![\p{L}\p{N}])")
+_STANDALONE_NUMBER = regex.compile(r"(?<![\p{L}\p{N}'\u2019])\p{Nd}+(?![\p{L}\p{N}'\u2019])")
 _DATE_LIKE = re.compile(r"(?<!\d)\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?!\d)")
 _WEB_REFERENCE = re.compile(r"https?://|www\.|\b[^\W_][\w.+-]*@[\w.-]+\.\w+", re.IGNORECASE)
-_TARGET_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+_TARGET_DIGITS = str.maketrans("0123456789\u06F0\u06F1\u06F2\u06F3\u06F4\u06F5\u06F6\u06F7\u06F8\u06F9", "٠١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨٩")
 
 
 def normalize_text(text):

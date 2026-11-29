@@ -25,6 +25,21 @@ class NormalizationTests(unittest.TestCase):
         self.assertIn("emoji_in_franco", cases)
         self.assertFalse(rejection)
 
+    def test_clean_dataset_pair_apostrophe_arabizi_and_persian_digits(self):
+        source, target, cases, rejection = clean_dataset_pair(
+            "3'er el-7'ara w 2'aseer", "غير الحرارة وقصير",
+        )
+        self.assertNotIn("source_number_without_target_digits", cases)
+        self.assertFalse(rejection)
+
+        _, target_num, cases_num, _ = clean_dataset_pair("ba3d 5 sneen", "بعد خمس سنين")
+        self.assertIn("source_number_without_target_digits", cases_num)
+        self.assertEqual(target_num, "بعد خمس سنين")
+
+        _, target_persian, _, rej_persian = clean_dataset_pair("ra2am 123", "رقم ۱۲۳")
+        self.assertEqual(target_persian, "رقم ١٢٣")
+        self.assertFalse(rej_persian)
+
     def test_normalize_text_strips_invisibles_and_normalizes_compat_forms(self):
         raw = f"\u202B\uFEFFﬁle \uFEFB \u06CC\u06A9\u06C1 \u0671 جد\u064Bا m² {SPAN_CHAR}\u200F\\n  El-3alam  "
         cleaned = normalize_text(raw)

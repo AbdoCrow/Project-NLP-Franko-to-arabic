@@ -1,0 +1,185 @@
+{
+  "run_name": "tf_quick",
+  "split_seed": 42,
+  "settings": {
+    "run_name": "tf_quick",
+    "model": "transformer",
+    "level": "char",
+    "epochs": 5,
+    "batch_size": 64,
+    "lr": 0.0005,
+    "warmup": 400,
+    "clip": 1.0,
+    "d_model": 128,
+    "nhead": 4,
+    "layers": 2,
+    "cell": "gru",
+    "hidden": 256,
+    "emb_dim": 256,
+    "dim_ff": 256,
+    "dropout": 0.1,
+    "label_smoothing": 0.1,
+    "max_len": 100,
+    "patience": 10,
+    "eval_every": 2,
+    "subset": 0,
+    "lines": true,
+    "max_train": 5000,
+    "max_dev": 200,
+    "log_every": 100,
+    "seed": 42,
+    "save_dir": "saved_models",
+    "exp_dir": "experiments"
+  },
+  "best_epoch": 5,
+  "dev_scores": {
+    "cer": 0.8255085070999104,
+    "wer": 1.2181425485961124,
+    "exact_match": 0.0
+  },
+  "history": [
+    {
+      "epoch": 2,
+      "train_loss": 3.7517302096644536,
+      "cer": 1.9191505692720994,
+      "wer": 2.0223182145428367,
+      "exact_match": 0.0
+    },
+    {
+      "epoch": 4,
+      "train_loss": 3.260404629043386,
+      "cer": 0.9096840220033261,
+      "wer": 1.2879769618430525,
+      "exact_match": 0.0
+    },
+    {
+      "epoch": 5,
+      "train_loss": 3.119146917439714,
+      "cer": 0.8255085070999104,
+      "wer": 1.2181425485961124,
+      "exact_match": 0.0
+    }
+  ],
+  "errors": [
+    {
+      "ID": "357708_1",
+      "franco": "el7adeeka elnabateya elmalakya fe ednbra.",
+      "reference": "الحديقة النباتية الملكية في إدنبرة.",
+      "prediction": "اليد الكليا المنا المنا في الي المنالي الي."
+    },
+    {
+      "ID": "357708_11",
+      "franco": "1. gawla 3elm elsalalat (tareeq elnabate)",
+      "reference": "1. جولة علم السلالات (طرق النباتات)",
+      "prediction": "- العلعال المعات الترالية التالية"
+    },
+    {
+      "ID": "357708_12",
+      "franco": "2. tab3a 3elm elsalalat lelkhodrawat eljatherya",
+      "reference": "2. طباعة علم السلالات للخضروات الجذرية",
+      "prediction": "التعب العلت المترات الترات الترالت الترالية"
+    },
+    {
+      "ID": "357708_13",
+      "franco": "3. rasam 3elm elsalalat lelkhodrawat eljatherya",
+      "reference": "3. رسم علم السلالات للخضروات الجذرية",
+      "prediction": "علمر المع المرات الترات الترية الترية"
+    },
+    {
+      "ID": "357708_14",
+      "franco": "4. 2a3mal faneya le 3elm elsalalat",
+      "reference": "4. أعمال فنية لعلم السلالات",
+      "prediction": "- المعل المعال المعال الت اللمالمات"
+    },
+    {
+      "ID": "357708_15",
+      "franco": "5. tastteb men gerhard lang",
+      "reference": "5. تركيب من قبل جيرهارد لانج",
+      "prediction": "تربت تربن ارين انت النينير ارين"
+    },
+    {
+      "ID": "357708_16",
+      "franco": "6. nadwa 3amalya",
+      "reference": "6. ندوة عملية",
+      "prediction": "المن وعد المعا"
+    },
+    {
+      "ID": "357708_17",
+      "franco": "7. magmo3a adwat le benaa' ashjar elsalalat",
+      "reference": "7. مجموعة أدوات لبناء أشجار السلالات",
+      "prediction": "حالم مع المع التالاست الست الأسالالاست الالصالال"
+    },
+    {
+      "ID": "357708_18",
+      "franco": "8. anshadet elmo7'adad",
+      "reference": "8. أنشطة المحاذاة",
+      "prediction": "- أند الددم الد"
+    },
+    {
+      "ID": "357708_19",
+      "franco": "9. mo7adathat soghyra",
+      "reference": "9. محادثات مصغرة",
+      "prediction": "- أستحد متحر ارية"
+    },
+    {
+      "ID": "409736_2",
+      "franco": "qera2a zat sila: 3'aba el-abgadeya le-mor7alat ma qabl el-madrasa wel-rawda",
+      "reference": "قراءة ذات صلة: ألعاب الأبجدية لمرحلة ما قبل المدرسة والروضة",
+      "prediction": "الارات المع المرات المالارالأوارة المالمارة المالأوالاراسالالمة"
+    },
+    {
+      "ID": "409736_3",
+      "franco": "3'aba aswat el-abgadeya",
+      "reference": "لعبة أصوات الأبجدية",
+      "prediction": "عب بتالات الأسبية"
+    },
+    {
+      "ID": "409736_6",
+      "franco": "e3dad 3'aba el-abgadeya",
+      "reference": "إعداد لعبة الأبجدية",
+      "prediction": "اعد بدد بعدية بيدية"
+    },
+    {
+      "ID": "409736_7",
+      "franco": "el-rawabit el-taliya tab3a.",
+      "reference": "الروابط التالية تابعة.",
+      "prediction": "البير البيبيات التاتالية."
+    },
+    {
+      "ID": "409736_8",
+      "franco": "lo7 3'aba el-abgadeya - el-nuskha el-abyad wel-aswad fe nehayet el-maqal",
+      "reference": "لوح لعبة الأبجدية - النسخة الأبيض والأسود في نهاية المقال",
+      "prediction": "العب البي البية الأوال الأسية الية الأوالية الفي الأست الي الية"
+    },
+    {
+      "ID": "409736_9",
+      "franco": "1. atbe3 lo7 el-3'aba.",
+      "reference": "1. اطبع لوح اللعبة.",
+      "prediction": "- بتعل بيب. العل."
+    },
+    {
+      "ID": "409736_12",
+      "franco": "la3b 3'aba aswat el-abgadeya",
+      "reference": "لعب لعبة أصوات الأبجدية",
+      "prediction": "البع البعب البية البات"
+    },
+    {
+      "ID": "409736_13",
+      "franco": "1. kol el-la3been heye7'otto 2ata3 el-la3b beta3tom 3ala el-nogom el-soghara.",
+      "reference": "1. كل اللاعبين هيحطوا قطعة اللعب بتاعتهم على النجمة الصفراء.",
+      "prediction": "- الكول اللبتعا العالت العلعل المع الت العلت العلعلعلت العالمعات العلمع."
+    },
+    {
+      "ID": "409736_15",
+      "franco": "3. el-la3eb el-tani he3mel nafs el-5otwat elly etwasaf fe el-5otwa 2.",
+      "reference": "3. اللاعب التاني هيعمل نفس الخطوات اللي اتوصف في الخطوة 2.",
+      "prediction": "علالع اللعل العلت الموات التوفي الت الفي الفي الموالت الفي الفي الفي الفي الفي."
+    },
+    {
+      "ID": "409736_16",
+      "franco": "4. el-la3eb el-awal elly yewsel le-nehayet lo7 el-3'aba, yekseb!",
+      "reference": "4. اللاعب الأول اللي يوصل لنهاية لوح اللعبة، يكسب!",
+      "prediction": "- اللعلي الليالي البي اللي اللي اللي الليهوالي الي الي الحبي الية."
+    }
+  ]
+}

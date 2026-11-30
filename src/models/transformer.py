@@ -6,9 +6,12 @@ Token ids come from tokenization.Tokenizer (pad=0, unk=1, sos=2, eos=3).
 Training convention:  decoder input = <sos> + target,  label = target + <eos>.
 """
 import math
+import warnings
 
 import torch
 import torch.nn as nn
+
+warnings.filterwarnings("ignore", message=".*enable_nested_tensor.*")  # harmless with norm_first=True
 
 
 class PositionalEncoding(nn.Module):

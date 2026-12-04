@@ -21,8 +21,8 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from src.evaluate import evaluate_predictions, evaluate_slices
-from src.examples import iter_examples
-from src.preprocessing import normalize_text
+from src.examples import iter_examples, split_aligned_sentences
+from src.preprocessing import is_valid_length_ratio, normalize_text
 from src.spans import (
     SPAN_CHAR,
     augment_franco_for_training,
@@ -60,39 +60,72 @@ def seed_everything(seed=42):
 
 
 _EDGE_PUNCT = "\"'()[]{}<>.,;:!?،؛؟«»…-_"
+NUM_WORD_TOKEN = "<num>"
+_PURE_NUMERIC_WORD_RE = re.compile(r"^[+#$€£]?\d+(?:[.,:/-]\d+)*%?$")
+# Keep ambiguous pure-digit Arabizi words (e.g. 3 -> ع/٣, 72 -> حق/٧٢) as distinct word embeddings.
+_AMBIGUOUS_DIGIT_WORDS = frozenset({"2", "3", "5", "7", "56", "72", "76"})
+_ELONGATED_CHAR_RE = re.compile(r"([a-z])\1{2,}")
+
+
+def _is_numeric_word_token(token):
+    """Return True for pure numeric/date/time/percent/currency tokens with zero Latin letters."""
+    if not token or token in _AMBIGUOUS_DIGIT_WORDS:
+        return False
+    return _PURE_NUMERIC_WORD_RE.match(token) is not None
 
 
 def _lookup_word_id(token, word_vocab):
+    num_id = word_vocab.get(NUM_WORD_TOKEN)
+    stripped = token.strip(_EDGE_PUNCT)
+    if num_id is not None and (_is_numeric_word_token(token) or (stripped and _is_numeric_word_token(stripped))):
+        return num_id
+
     word_id = word_vocab.get(token)
     if word_id is not None:
         return word_id
-    word_id = word_vocab.get(token.lower())
+    lower = token.lower()
+    word_id = word_vocab.get(lower)
     if word_id is not None:
         return word_id
-    stripped = token.strip(_EDGE_PUNCT)
+
+    candidate = lower
     if stripped and stripped != token:
         word_id = word_vocab.get(stripped)
         if word_id is not None:
             return word_id
-        word_id = word_vocab.get(stripped.lower())
+        candidate = stripped.lower()
+        word_id = word_vocab.get(candidate)
         if word_id is not None:
             return word_id
+
+    # De-elongate OOV multi-character words with 3+ repeated lowercase letters (char channel stays untouched).
+    # Skip pure single-letter tokens (e.g. www, iii, ppp, ccc, hhh) and short 3->1 collapses (e.g. ieee->ie, 2eddd->2ed).
+    if len(set(candidate)) > 1 and _ELONGATED_CHAR_RE.search(candidate):
+        collapsed_2 = _ELONGATED_CHAR_RE.sub(r"\1\1", candidate)
+        word_id = word_vocab.get(collapsed_2)
+        if word_id is not None:
+            return word_id
+        collapsed_1 = _ELONGATED_CHAR_RE.sub(r"\1", candidate)
+        if len(collapsed_1) >= 4:
+            word_id = word_vocab.get(collapsed_1)
+            if word_id is not None:
+                return word_id
     return UNK_ID
 
 
-def _extract_word_tokens(text):
+def _extract_word_tokens(text, use_num_token=True):
     """Yield normalized word tokens for building src_word_vocab without edge punctuation."""
     for raw in text.split():
         if SPAN_CHAR in raw:
             for piece in raw.split(SPAN_CHAR):
                 cleaned = piece.strip(_EDGE_PUNCT).lower()
                 if cleaned:
-                    yield cleaned
+                    yield NUM_WORD_TOKEN if (use_num_token and _is_numeric_word_token(cleaned)) else cleaned
             yield SPAN_CHAR
         else:
             cleaned = raw.strip(_EDGE_PUNCT).lower()
             if cleaned:
-                yield cleaned
+                yield NUM_WORD_TOKEN if (use_num_token and _is_numeric_word_token(cleaned)) else cleaned
 
 
 def align_char_word_ids(text, word_vocab, add_eos=True):
@@ -184,6 +217,14 @@ def verify_splits_disjoint(train_path, val_path, test_path):
     return report
 
 
+def _expand_long_row(row, franco, egyptian, max_chars, split_long_lines):
+    """Sub-split aligned non-fallback lines longer than max_chars into aligned sentences."""
+    if split_long_lines and not row.get("fallback") and (len(franco) > max_chars or len(egyptian) > max_chars):
+        pairs = split_aligned_sentences(franco, egyptian, max_chars=max_chars)
+        return pairs, len(pairs) > 1
+    return [(franco, egyptian)], False
+
+
 def prepare_splits(
     train_source="data/train.examples.jsonl.gz",
     dev_source="data/dev.examples.jsonl.gz",
@@ -193,9 +234,10 @@ def prepare_splits(
     test_size=2000,
     val_parent_ratio=0.10,
     max_chars=300,
-    min_chars=3,
+    min_chars=2,
     min_ratio=0.55,
     max_ratio=1.30,
+    split_long_lines=True,
     seed=42,
 ):
     """Build strictly disjoint train.jsonl, val.jsonl, and untouched test.jsonl files."""
@@ -204,15 +246,20 @@ def prepare_splits(
 
     # 1. Sample untouched test examples strictly from the team's held-out dev file.
     test_rng = random.Random(seed + 2)
-    test_pool, test_scanned, test_eligible = [], 0, 0
+    test_pool, test_scanned, test_eligible, dev_long_lines_split = [], 0, 0, 0
     for row in iter_examples(dev_source):
         test_scanned += 1
         franco = normalize_text(" ".join(row["source"][:-1]))
         egyptian = normalize_text(" ".join(row["target"][1:-1]))
-        if min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars:
-            test_eligible += 1
-            item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
-            _reservoir_add(test_pool, test_eligible, item, test_size, test_rng)
+        pairs, was_split = _expand_long_row(row, franco, egyptian, max_chars, split_long_lines)
+        if was_split:
+            dev_long_lines_split += 1
+        for sub_idx, (fr_seg, eg_seg) in enumerate(pairs, 1):
+            if min_chars <= len(fr_seg) <= max_chars and min_chars <= len(eg_seg) <= max_chars:
+                test_eligible += 1
+                part = f"{row['part']}.{sub_idx}" if was_split else row["part"]
+                item = {"ID": row["ID"], "part": part, "Franco": fr_seg, "Egyptian": eg_seg}
+                _reservoir_add(test_pool, test_eligible, item, test_size, test_rng)
     test_rng.shuffle(test_pool)
     test_sources = {normalize_text(row["Franco"]).lower() for row in test_pool}
 
@@ -223,6 +270,7 @@ def prepare_splits(
     train_pool, val_pool = [], []
     stats = {
         "train_source_scanned": 0,
+        "train_long_lines_split": 0,
         "skipped_test_overlap": 0,
         "skipped_length_bounds": 0,
         "train_skipped_fallback": 0,
@@ -230,6 +278,7 @@ def prepare_splits(
         "train_eligible": 0,
         "val_eligible": 0,
         "dev_source_scanned": test_scanned,
+        "dev_long_lines_split": dev_long_lines_split,
         "test_eligible": test_eligible,
     }
 
@@ -237,27 +286,32 @@ def prepare_splits(
         stats["train_source_scanned"] += 1
         franco = normalize_text(" ".join(row["source"][:-1]))
         egyptian = normalize_text(" ".join(row["target"][1:-1]))
-        if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
-            stats["skipped_length_bounds"] += 1
-            continue
-        if franco.lower() in test_sources:
-            stats["skipped_test_overlap"] += 1
-            continue
+        pairs, was_split = _expand_long_row(row, franco, egyptian, max_chars, split_long_lines)
+        if was_split:
+            stats["train_long_lines_split"] += 1
+        is_val = _is_val_parent(row["ID"], val_parent_ratio, seed)
+        for sub_idx, (fr_seg, eg_seg) in enumerate(pairs, 1):
+            if not (min_chars <= len(fr_seg) <= max_chars and min_chars <= len(eg_seg) <= max_chars):
+                stats["skipped_length_bounds"] += 1
+                continue
+            if fr_seg.lower() in test_sources:
+                stats["skipped_test_overlap"] += 1
+                continue
 
-        item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
-        if _is_val_parent(row["ID"], val_parent_ratio, seed):
-            stats["val_eligible"] += 1
-            _reservoir_add(val_pool, stats["val_eligible"], item, val_size, val_rng)
-        else:
-            if row.get("fallback"):
-                stats["train_skipped_fallback"] += 1
-                continue
-            ratio = len(egyptian) / max(len(franco), 1)
-            if ratio < min_ratio or ratio > max_ratio:
-                stats["train_skipped_ratio"] += 1
-                continue
-            stats["train_eligible"] += 1
-            _reservoir_add(train_pool, stats["train_eligible"], item, train_capacity, train_rng)
+            part = f"{row['part']}.{sub_idx}" if was_split else row["part"]
+            item = {"ID": row["ID"], "part": part, "Franco": fr_seg, "Egyptian": eg_seg}
+            if is_val:
+                stats["val_eligible"] += 1
+                _reservoir_add(val_pool, stats["val_eligible"], item, val_size, val_rng)
+            else:
+                if row.get("fallback"):
+                    stats["train_skipped_fallback"] += 1
+                    continue
+                if not is_valid_length_ratio(fr_seg, eg_seg, min_ratio=min_ratio, max_ratio=max_ratio):
+                    stats["train_skipped_ratio"] += 1
+                    continue
+                stats["train_eligible"] += 1
+                _reservoir_add(train_pool, stats["train_eligible"], item, train_capacity, train_rng)
 
     val_rng.shuffle(val_pool)
     train_rng.shuffle(train_pool)
@@ -282,6 +336,7 @@ def prepare_splits(
         "seed": seed,
         "max_chars": max_chars,
         "min_chars": min_chars,
+        "split_long_lines": split_long_lines,
         "train_ratio_filter": [min_ratio, max_ratio],
         "val_parent_ratio": val_parent_ratio,
         "stats": stats,
@@ -303,10 +358,11 @@ def prepare_full_splits(
     output_dir="data/splits_full",
     val_parent_ratio=0.10,
     max_chars=300,
-    min_chars=3,
+    min_chars=2,
     min_ratio=0.55,
     max_ratio=1.30,
     num_shuffle_buckets=32,
+    split_long_lines=True,
     seed=42,
 ):
     """Stream all eligible examples into deterministic, disjoint train/val/test JSONL files."""
@@ -318,9 +374,11 @@ def prepare_full_splits(
 
     stats = {
         "dev_source_scanned": 0,
+        "dev_long_lines_split": 0,
         "test_skipped_length_bounds": 0,
         "test_count": 0,
         "train_source_scanned": 0,
+        "train_long_lines_split": 0,
         "skipped_length_bounds": 0,
         "skipped_test_overlap": 0,
         "val_count": 0,
@@ -339,13 +397,19 @@ def prepare_full_splits(
             stats["dev_source_scanned"] += 1
             franco = normalize_text(" ".join(row["source"][:-1]))
             egyptian = normalize_text(" ".join(row["target"][1:-1]))
-            if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
-                stats["test_skipped_length_bounds"] += 1
-                continue
-            test_digests.add(_text_digest(franco))
-            item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
-            test_stream.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
-            stats["test_count"] += 1
+            pairs, was_split = _expand_long_row(row, franco, egyptian, max_chars, split_long_lines)
+            if was_split:
+                stats["dev_long_lines_split"] += 1
+                test_digests.add(_text_digest(franco))
+            for sub_idx, (fr_seg, eg_seg) in enumerate(pairs, 1):
+                if not (min_chars <= len(fr_seg) <= max_chars and min_chars <= len(eg_seg) <= max_chars):
+                    stats["test_skipped_length_bounds"] += 1
+                    continue
+                test_digests.add(_text_digest(fr_seg))
+                part = f"{row['part']}.{sub_idx}" if was_split else row["part"]
+                item = {"ID": row["ID"], "part": part, "Franco": fr_seg, "Egyptian": eg_seg}
+                test_stream.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
+                stats["test_count"] += 1
     test_tmp.replace(test_path)
 
     # Pass 2: partition train.examples.jsonl.gz by parent ID into val.jsonl and 32 shuffle buckets.
@@ -361,34 +425,41 @@ def prepare_full_splits(
                     stats["train_source_scanned"] += 1
                     franco = normalize_text(" ".join(row["source"][:-1]))
                     egyptian = normalize_text(" ".join(row["target"][1:-1]))
-                    if not (min_chars <= len(franco) <= max_chars and min_chars <= len(egyptian) <= max_chars):
-                        stats["skipped_length_bounds"] += 1
-                        continue
-                    digest = _text_digest(franco)
-                    if digest in test_digests:
-                        stats["skipped_test_overlap"] += 1
-                        continue
+                    pairs, was_split = _expand_long_row(row, franco, egyptian, max_chars, split_long_lines)
+                    if was_split:
+                        stats["train_long_lines_split"] += 1
+                    is_val = _is_val_parent(row["ID"], val_parent_ratio, seed)
+                    if was_split and is_val:
+                        val_digests.add(_text_digest(franco))
+                    for sub_idx, (fr_seg, eg_seg) in enumerate(pairs, 1):
+                        if not (min_chars <= len(fr_seg) <= max_chars and min_chars <= len(eg_seg) <= max_chars):
+                            stats["skipped_length_bounds"] += 1
+                            continue
+                        digest = _text_digest(fr_seg)
+                        if digest in test_digests:
+                            stats["skipped_test_overlap"] += 1
+                            continue
 
-                    item = {"ID": row["ID"], "part": row["part"], "Franco": franco, "Egyptian": egyptian}
-                    line_str = json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n"
-                    if _is_val_parent(row["ID"], val_parent_ratio, seed):
-                        val_digests.add(digest)
-                        val_stream.write(line_str)
-                        stats["val_count"] += 1
-                    else:
-                        if row.get("fallback"):
-                            stats["train_skipped_fallback"] += 1
-                            continue
-                        ratio = len(egyptian) / max(len(franco), 1)
-                        if ratio < min_ratio or ratio > max_ratio:
-                            stats["train_skipped_ratio"] += 1
-                            continue
-                        b_digest = hashlib.sha256(
-                            f"{seed}\0{row['ID']}\0{row['part']}".encode("utf-8")
-                        ).digest()
-                        bucket_idx = int.from_bytes(b_digest[:4], "big") % num_shuffle_buckets
-                        bucket_streams[bucket_idx].write(line_str)
-                        stats["train_candidates"] += 1
+                        part = f"{row['part']}.{sub_idx}" if was_split else row["part"]
+                        item = {"ID": row["ID"], "part": part, "Franco": fr_seg, "Egyptian": eg_seg}
+                        line_str = json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n"
+                        if is_val:
+                            val_digests.add(digest)
+                            val_stream.write(line_str)
+                            stats["val_count"] += 1
+                        else:
+                            if row.get("fallback"):
+                                stats["train_skipped_fallback"] += 1
+                                continue
+                            if not is_valid_length_ratio(fr_seg, eg_seg, min_ratio=min_ratio, max_ratio=max_ratio):
+                                stats["train_skipped_ratio"] += 1
+                                continue
+                            b_digest = hashlib.sha256(
+                                f"{seed}\0{row['ID']}\0{part}".encode("utf-8")
+                            ).digest()
+                            bucket_idx = int.from_bytes(b_digest[:4], "big") % num_shuffle_buckets
+                            bucket_streams[bucket_idx].write(line_str)
+                            stats["train_candidates"] += 1
         finally:
             for stream in bucket_streams:
                 stream.close()
@@ -425,6 +496,7 @@ def prepare_full_splits(
         "full_split": True,
         "max_chars": max_chars,
         "min_chars": min_chars,
+        "split_long_lines": split_long_lines,
         "train_ratio_filter": [min_ratio, max_ratio],
         "val_parent_ratio": val_parent_ratio,
         "num_shuffle_buckets": num_shuffle_buckets,
@@ -618,7 +690,8 @@ def evaluate_loss(model, loader, device):
 
 @torch.inference_mode()
 def evaluate_generation(model, encoded_examples, tgt_vocab, tokenizer_name, device,
-                        batch_size=64, max_steps=None):
+                        batch_size=64, max_steps=None, beam_size=1,
+                        length_penalty=0.8, no_repeat_ngram_size=0):
     """Generate predictions freely and compute CER, WER, exact match, and EOS rate."""
     model.eval()
     join_with = "" if tokenizer_name == "char" else " "
@@ -633,7 +706,13 @@ def evaluate_generation(model, encoded_examples, tgt_vocab, tokenizer_name, devi
             source_word_ids = source_word_ids.to(device)
 
         generated, hit_limit = model.generate(
-            source_ids, source_lengths, source_word_ids=source_word_ids, max_steps=max_steps
+            source_ids,
+            source_lengths,
+            source_word_ids=source_word_ids,
+            max_steps=max_steps,
+            beam_size=beam_size,
+            length_penalty=length_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
         )
         token_lists = generated.cpu().tolist()
         limit_flags = hit_limit.cpu().tolist()
@@ -768,6 +847,7 @@ def _atomic_torch_save(payload, path):
 
 def _vocab_from_counter(counts, min_freq=1, max_size=None, seed_tokens=(), token_filter=None):
     vocab = {PAD_TOKEN: PAD_ID, UNK_TOKEN: UNK_ID, BOS_TOKEN: BOS_ID, EOS_TOKEN: EOS_ID}
+    reserved_seeds = [t for t in seed_tokens if t not in vocab and (token_filter is None or token_filter(t))]
     candidates = [
         (token, count)
         for token, count in counts.items()
@@ -775,18 +855,32 @@ def _vocab_from_counter(counts, min_freq=1, max_size=None, seed_tokens=(), token
     ]
     candidates.sort(key=lambda item: (-item[1], item[0]))
     if max_size is not None:
-        candidates = candidates[: max_size - len(vocab)]
-    for token, _ in candidates:
-        vocab[token] = len(vocab)
-    for token in seed_tokens:
-        if token not in vocab and (max_size is None or len(vocab) < max_size):
+        limit = max(0, max_size - len(vocab))
+        chosen = [token for token, _ in candidates[:limit]]
+        chosen_set = set(chosen)
+        missing_seeds = [t for t in reserved_seeds if t not in chosen_set]
+        if missing_seeds and len(chosen) + len(missing_seeds) > limit:
+            chosen = chosen[: max(0, limit - len(missing_seeds))]
+        for token in chosen:
             vocab[token] = len(vocab)
+        for token in missing_seeds:
+            if len(vocab) < max_size:
+                vocab[token] = len(vocab)
+    else:
+        for token, _ in candidates:
+            vocab[token] = len(vocab)
+        for token in reserved_seeds:
+            if token not in vocab:
+                vocab[token] = len(vocab)
     return vocab
 
 
 def build_streaming_vocabs(train_path, char_min_freq=25, word_min_freq=5,
-                           word_max_size=80000, use_spans=False, extra_terms=None):
+                           word_max_size=80000, use_spans=False, extra_terms=None,
+                           use_num_token=None):
     """Stream train.jsonl once to build seeded Franco/Egyptian char vocabs and a capped Franco word vocab."""
+    if use_num_token is None:
+        use_num_token = not use_spans
     src_chars, tgt_chars, src_words = Counter(), Counter(), Counter()
     with Path(train_path).open("r", encoding="utf-8") as stream:
         for line in stream:
@@ -798,7 +892,7 @@ def build_streaming_vocabs(train_path, char_min_freq=25, word_min_freq=5,
                 fr, eg, _ = mask_paired_spans(fr, eg, extra_terms=extra_terms)
             src_chars.update(fr)
             tgt_chars.update(eg)
-            src_words.update(_extract_word_tokens(fr))
+            src_words.update(_extract_word_tokens(fr, use_num_token=use_num_token))
 
     src_vocab = _vocab_from_counter(
         src_chars, min_freq=char_min_freq, seed_tokens=CORE_CHAR_SEEDS, token_filter=is_valid_vocab_char
@@ -806,7 +900,10 @@ def build_streaming_vocabs(train_path, char_min_freq=25, word_min_freq=5,
     tgt_vocab = _vocab_from_counter(
         tgt_chars, min_freq=char_min_freq, seed_tokens=CORE_CHAR_SEEDS, token_filter=is_valid_vocab_char
     )
-    src_word_vocab = _vocab_from_counter(src_words, min_freq=word_min_freq, max_size=word_max_size)
+    word_seeds = (NUM_WORD_TOKEN,) if use_num_token else ()
+    src_word_vocab = _vocab_from_counter(
+        src_words, min_freq=word_min_freq, max_size=word_max_size, seed_tokens=word_seeds
+    )
     if use_spans:
         for vocab in (src_vocab, tgt_vocab, src_word_vocab):
             if SPAN_CHAR not in vocab:
@@ -1041,6 +1138,7 @@ def fit_streaming(
     use_spans=False,
     augment_arabizi=False,
     aug_prob=0.12,
+    normalize_franco=None,
     skip_test_eval=False,
 ):
     """Stream full-split training in bounded RAM chunks with periodic validation and resume support."""
@@ -1064,6 +1162,8 @@ def fit_streaming(
         tgt_vocab = saved["tgt_vocab"]
         src_word_vocab = saved["src_word_vocab"]
         use_spans = saved.get("use_spans", use_spans)
+        if normalize_franco is None:
+            normalize_franco = saved.get("normalize_franco", not use_spans)
         passthrough_terms = saved.get("passthrough_terms")
         scheduler_type = saved.get("scheduler_type", scheduler_type)
         warmup_chunks = saved.get("warmup_chunks", warmup_chunks)
@@ -1086,7 +1186,7 @@ def fit_streaming(
             start_epoch, start_chunk = saved["epoch"], saved["chunk"]
         _log_line(
             f"Resumed {latest_path} at epoch={start_epoch} after chunk={start_chunk}/{total_chunks} "
-            f"(best_val_CER={best_val_cer}, spans={use_spans}, RSS={_rss_mb():.0f}MB)",
+            f"(best_val_CER={best_val_cer}, spans={use_spans}, norm_franco={normalize_franco}, RSS={_rss_mb():.0f}MB)",
             log_path,
         )
     elif init_from is not None:
@@ -1098,6 +1198,8 @@ def fit_streaming(
         tgt_vocab = saved["tgt_vocab"]
         src_word_vocab = saved["src_word_vocab"]
         use_spans = saved.get("use_spans", use_spans)
+        if normalize_franco is None:
+            normalize_franco = saved.get("normalize_franco", False)
         passthrough_terms = saved.get("passthrough_terms")
         model = Seq2Seq(**saved["config"]).to(device)
         model.load_state_dict(saved["state_dict"])
@@ -1111,11 +1213,13 @@ def fit_streaming(
         start_epoch, start_chunk = 1, 0
         _log_line(
             f"Initialized weights/vocabs from {init_path} with fresh AdamW(lr={lr}, wd={weight_decay}) "
-            f"(prior_best_CER={best_val_cer}, spans={use_spans}, "
+            f"(prior_best_CER={best_val_cer}, spans={use_spans}, norm_franco={normalize_franco}, "
             f"passthrough={len(passthrough_terms) if passthrough_terms else 0}, RSS={_rss_mb():.0f}MB)",
             log_path,
         )
     else:
+        if normalize_franco is None:
+            normalize_franco = not use_spans
         t0 = time.perf_counter()
         passthrough_terms = mine_passthrough_lexicon(train_path) if use_spans else None
         if passthrough_terms is not None:
@@ -1135,7 +1239,8 @@ def fit_streaming(
         _log_line(
             f"Built vocabs in {time.perf_counter()-t0:.1f}s -> "
             f"Franco chars={len(src_vocab)}, Egyptian chars={len(tgt_vocab)}, "
-            f"Franco words={len(src_word_vocab)}, spans={use_spans}, "
+            f"Franco words={len(src_word_vocab)}, num_token={NUM_WORD_TOKEN in src_word_vocab}, "
+            f"spans={use_spans}, norm_franco={normalize_franco}, "
             f"passthrough={len(passthrough_terms) if passthrough_terms else 0} (RSS={_rss_mb():.0f}MB)",
             log_path,
         )
@@ -1196,21 +1301,22 @@ def fit_streaming(
             if epoch == start_epoch and chunk_num <= start_chunk:
                 continue
 
-            if use_spans:
+            if use_spans or augment_arabizi:
                 aug_rng = random.Random(seed + epoch * 10000 + chunk_num)
                 prepared = []
                 for row in raw_chunk:
                     fr, eg = row["Franco"], row["Egyptian"]
-                    if not is_clean_training_pair(fr, eg):
-                        continue
-                    fr_m, eg_m, _ = mask_paired_spans(fr, eg, extra_terms=passthrough_terms)
+                    if use_spans:
+                        if not is_clean_training_pair(fr, eg):
+                            continue
+                        fr, eg, _ = mask_paired_spans(fr, eg, extra_terms=passthrough_terms)
                     if augment_arabizi:
-                        fr_m = augment_franco_for_training(fr_m, eg_m, aug_rng, prob=aug_prob)
+                        fr = augment_franco_for_training(fr, eg, aug_rng, prob=aug_prob)
                     prepared.append({
                         "ID": row["ID"],
                         "part": row["part"],
-                        "Franco": fr_m,
-                        "Egyptian": eg_m,
+                        "Franco": fr,
+                        "Egyptian": eg,
                     })
                 del raw_chunk
                 chunk_len = len(prepared)
@@ -1303,6 +1409,7 @@ def fit_streaming(
                         "tokenizer_name": "char",
                         "src_word_vocab": src_word_vocab,
                         "use_spans": use_spans,
+                        "normalize_franco": normalize_franco,
                         "passthrough_terms": passthrough_terms,
                         "scheduler_type": scheduler_type,
                         "warmup_chunks": warmup_chunks,
@@ -1334,6 +1441,7 @@ def fit_streaming(
                             "tokenizer_name": "char",
                             "src_word_vocab": src_word_vocab,
                             "use_spans": use_spans,
+                            "normalize_franco": normalize_franco,
                             "passthrough_terms": passthrough_terms,
                             "epoch": epoch,
                             "chunk": chunk_num,
@@ -1364,6 +1472,7 @@ def fit_streaming(
         "best_epoch": best_saved["epoch"],
         "best_chunk": best_saved["chunk"],
         "use_spans": use_spans,
+        "normalize_franco": normalize_franco,
         "best_val_metrics": best_saved["metrics"],
     }
 
@@ -1393,6 +1502,28 @@ def fit_streaming(
             final_report["val_10k_greedy_slices"] = evaluate_slices(val_10k_records)
             _log_line(f"FINAL Val 10K (Greedy): {json.dumps(val_10k_greedy)}", log_path)
             del val_10k_raw, val_10k_records
+            gc.collect()
+        else:
+            val_2k_beam, val_2k_records = evaluate_generation(
+                model, val_enc, tgt_vocab, "char", device,
+                batch_size=batch_size, beam_size=4, no_repeat_ngram_size=18,
+            )
+            final_report["val_2k_beam4"] = val_2k_beam
+            final_report["val_2k_beam4_slices"] = evaluate_slices(val_2k_records)
+            _log_line(f"FINAL Val 2K (Beam=4): {json.dumps(val_2k_beam)}", log_path)
+
+            val_10k_raw = _sample_jsonl_split(val_path, 10000, seed=seed + 99)
+            val_10k_enc = encode_examples(
+                val_10k_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+            )
+            val_10k_greedy, val_10k_records = evaluate_generation(
+                model, val_10k_enc, tgt_vocab, "char", device,
+                batch_size=batch_size, beam_size=1, no_repeat_ngram_size=18,
+            )
+            final_report["val_10k_greedy"] = val_10k_greedy
+            final_report["val_10k_greedy_slices"] = evaluate_slices(val_10k_records)
+            _log_line(f"FINAL Val 10K (Greedy): {json.dumps(val_10k_greedy)}", log_path)
+            del val_10k_raw, val_10k_enc, val_10k_records
             gc.collect()
     else:
         if shared_test_path and Path(shared_test_path).exists():
@@ -1437,6 +1568,7 @@ def fit_streaming(
             sent, model, src_vocab, tgt_vocab, "char",
             src_word_vocab=src_word_vocab, use_spans=use_spans,
             extra_terms=passthrough_terms, beam_size=4, no_repeat_ngram_size=18,
+            normalize_franco=normalize_franco,
         )
         pdf_preds[sent] = out
         _log_line(f"  PDF: {sent} -> {out['text']} (hit_limit={out['hit_decode_limit']})", log_path)
@@ -1451,6 +1583,7 @@ def fit_streaming(
                 t4_rows[0]["Franco"], model, src_vocab, tgt_vocab, "char",
                 src_word_vocab=src_word_vocab, use_spans=use_spans,
                 extra_terms=passthrough_terms, beam_size=4, no_repeat_ngram_size=18,
+                normalize_franco=normalize_franco,
             )
             t4_metrics = evaluate_predictions(
                 [normalize_text(t4_pred["text"])], [normalize_text(t4_rows[0]["Egyptian"])]
@@ -1474,12 +1607,14 @@ def fit_streaming(
                 src_word_vocab=src_word_vocab, use_spans=use_spans,
                 extra_terms=passthrough_terms, preserve_english=False,
                 beam_size=4, no_repeat_ngram_size=18,
+                normalize_franco=normalize_franco,
             )
             p_eng = predict_text(
                 fr, model, src_vocab, tgt_vocab, "char",
                 src_word_vocab=src_word_vocab, use_spans=use_spans,
                 extra_terms=passthrough_terms, preserve_english=True,
                 beam_size=4, no_repeat_ngram_size=18,
+                normalize_franco=normalize_franco,
             )
             extra_out.append({
                 "Franco": fr,
@@ -1506,6 +1641,8 @@ def main():
     parser.add_argument("--val-size", type=int, default=2000)
     parser.add_argument("--test-size", type=int, default=2000)
     parser.add_argument("--max-chars", type=int, default=300)
+    parser.add_argument("--no-split-long-lines", action="store_true",
+                        help="Disable sentence-splitting recovery for aligned lines longer than --max-chars")
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--train-path", type=Path, default=Path("data/splits_full/train.jsonl"))
     parser.add_argument("--val-path", type=Path, default=Path("data/splits_full/val.jsonl"))
@@ -1544,12 +1681,14 @@ def main():
             val_size=args.val_size,
             test_size=args.test_size,
             max_chars=args.max_chars,
+            split_long_lines=not args.no_split_long_lines,
         )
         print(json.dumps(report, indent=2))
     elif args.prepare_full_splits:
         report = prepare_full_splits(
             output_dir=args.output_dir or Path("data/splits_full"),
             max_chars=args.max_chars,
+            split_long_lines=not args.no_split_long_lines,
         )
         print(json.dumps(report, indent=2))
     elif args.train_full_gru:

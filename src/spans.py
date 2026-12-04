@@ -415,8 +415,10 @@ def is_clean_training_pair(franco, egyptian):
 
 
 _LOWER_FRANCO_WORD_RE = re.compile(r"^[a-z0-9']+$")
+_ELONGATED_LATIN_RE = re.compile(r"([a-z])\1{2,}")
 _CONSONANTS = frozenset("bcdfghjklmnpqrstvwxyz2356789")
 _DROPPABLE_VOWELS = frozenset("aei")
+_ELONGATABLE_VOWELS = frozenset("aeiouy")
 
 
 def _drop_one_internal_vowel(token, rng):
@@ -435,8 +437,28 @@ def _drop_one_internal_vowel(token, rng):
     return token[:drop_idx] + token[drop_idx + 1:]
 
 
+def _elongate_one_letter(token, rng):
+    """Stretch a vowel or final Latin letter 3-5x (e.g. bokra -> bokraaaa, keteer -> keteeeeer)."""
+    if len(token) < 4 or _ELONGATED_LATIN_RE.search(token):
+        return token
+    runs = []
+    idx = 0
+    while idx < len(token):
+        ch = token[idx]
+        end = idx + 1
+        while end < len(token) and token[end] == ch:
+            end += 1
+        if ch in _ELONGATABLE_VOWELS or (end == len(token) and ch.isalpha()):
+            runs.append((idx, end, ch))
+        idx = end
+    if not runs:
+        return token
+    start, end, ch = rng.choice(runs)
+    return token[:start] + (ch * rng.randint(3, 5)) + token[end:]
+
+
 def augment_franco_for_training(franco, egyptian, rng, prob=0.12):
-    """Apply lightweight, target-conditioned Arabizi spelling augmentation for training only."""
+    """Apply lightweight, target-conditioned Arabizi spelling and elongation augmentation for training only."""
     if rng.random() > prob:
         return franco
 
@@ -486,5 +508,19 @@ def augment_franco_for_training(franco, egyptian, rng, prob=0.12):
             out_tokens.append(updated)
         else:
             out_tokens.append(tok)
+
+    # Stretch at most one eligible word per augmented sentence (~30% of augmented pairs) for elongation robustness.
+    if rng.random() < 0.30:
+        elongatable = [
+            idx for idx, tok in enumerate(out_tokens)
+            if SPAN_CHAR not in tok
+            and len(tok) >= 4
+            and _LOWER_FRANCO_WORD_RE.match(tok)
+            and any(ch.isalpha() for ch in tok)
+            and not _ELONGATED_LATIN_RE.search(tok)
+        ]
+        if elongatable:
+            pick = rng.choice(elongatable)
+            out_tokens[pick] = _elongate_one_letter(out_tokens[pick], rng)
 
     return " ".join(out_tokens)

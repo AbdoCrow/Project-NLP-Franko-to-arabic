@@ -1,12 +1,5 @@
-"""Training entry point for the RNN and Transformer experiments."""
+"""Training entry point for the RNN and Transformer experiments.
 
-<<<<<<< HEAD
-# TODO: Load the existing data/train.csv and data/dev.csv; do not resplit.
-# TODO: Select a representation/model and train using training examples only.
-# TODO: Evaluate with evaluate.py and select checkpoints by lowest dev CER.
-# TODO: Save weights plus vocabulary/settings under saved_models/.
-# TODO: Record the split seed, settings, all three scores, and errors in experiments/.
-=======
 Transformer:  python train.py --model transformer --level char --epochs 40 --run_name tf_char_small
 RNN (GRU):    python train.py --model rnn --cell gru --level char --epochs 40 --run_name gru_char
 Sanity:       python train.py --subset 50 --epochs 300 --dropout 0 --label_smoothing 0 --eval_every 25
@@ -197,4 +190,3 @@ def run(args, train_df=None, dev_df=None):
 
 if __name__ == "__main__":
     run(get_parser().parse_args())
->>>>>>> 7958f19 (roll in)

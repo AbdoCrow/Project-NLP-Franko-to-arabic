@@ -1,9 +1,11 @@
-"""Transformer sequence-to-sequence model for Franco-to-Egyptian transliteration.
+"""Transformer encoder-decoder with the same interface as src/models/rnn.Seq2Seq.
 
-Standard encoder-decoder with sinusoidal positional encoding, padding masks and a
-causal decoder mask. Defaults follow the plan: small (3 layers, d_model 256, 4 heads).
-Token ids come from tokenization.Tokenizer (pad=0, unk=1, sos=2, eos=3).
-Training convention:  decoder input = <sos> + target,  label = target + <eos>.
+Drop-in for src/train.py, src/predict.py and evaluate_generation:
+    model(source_ids, source_lengths, target_in, source_word_ids=None, teacher_forcing_ratio=1.0) -> logits
+    model.generate(source_ids, source_lengths, source_word_ids=None, max_steps=None, beam_size=1,
+                   length_penalty=0.8, no_repeat_ngram_size=0) -> (token_ids (B,T), hit_limit (B,) bool)
+`model.config` holds only plain constructor kwargs (checkpoints load with weights_only=True).
+Token ids follow src/tokenization.py: PAD=0, UNK=1, BOS=2, EOS=3.
 """
 import math
 import warnings
@@ -11,13 +13,16 @@ import warnings
 import torch
 import torch.nn as nn
 
-warnings.filterwarnings("ignore", message=".*enable_nested_tensor.*")  # harmless with norm_first=True
+from src.tokenization import BOS_ID, EOS_ID, PAD_ID
+
+warnings.filterwarnings("ignore", message=".*enable_nested_tensor.*")
 
 
 class PositionalEncoding(nn.Module):
-    def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 512):
+    def __init__(self, d_model, dropout=0.1, max_len=512):
         super().__init__()
-        assert d_model % 2 == 0, "d_model must be even"
+        if d_model % 2:
+            raise ValueError("hidden_dim (d_model) must be even")
         self.dropout = nn.Dropout(dropout)
         pos = torch.arange(max_len).unsqueeze(1).float()
         div = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
@@ -31,62 +36,117 @@ class PositionalEncoding(nn.Module):
 
 
 class TransformerSeq2Seq(nn.Module):
-    def __init__(self, src_vocab: int, tgt_vocab: int, d_model: int = 256, nhead: int = 4,
-                 num_encoder_layers: int = 3, num_decoder_layers: int = 3, dim_ff: int = 1024,
-                 dropout: float = 0.1, pad_id: int = 0, max_len: int = 512):
+    def __init__(self, src_vocab_size, tgt_vocab_size, hidden_dim=256, nhead=4, num_layers=3,
+                 dim_ff=1024, dropout=0.1, word_vocab_size=0, max_len=512):
         super().__init__()
-        self.d_model, self.pad_id, self.max_len = d_model, pad_id, max_len
-        self.src_emb = nn.Embedding(src_vocab, d_model, padding_idx=pad_id)
-        self.tgt_emb = nn.Embedding(tgt_vocab, d_model, padding_idx=pad_id)
-        self.pos = PositionalEncoding(d_model, dropout, max_len)
+        self.config = {
+            "model_type": "transformer", "src_vocab_size": src_vocab_size,
+            "tgt_vocab_size": tgt_vocab_size, "hidden_dim": hidden_dim, "nhead": nhead,
+            "num_layers": num_layers, "dim_ff": dim_ff, "dropout": dropout,
+            "word_vocab_size": word_vocab_size, "max_len": max_len,
+        }
+        self.d_model, self.max_len = hidden_dim, max_len
+        self.src_emb = nn.Embedding(src_vocab_size, hidden_dim, padding_idx=PAD_ID)
+        self.tgt_emb = nn.Embedding(tgt_vocab_size, hidden_dim, padding_idx=PAD_ID)
+        # Optional hybrid input: word-level id aligned to every source character (added to the char embedding).
+        self.word_emb = nn.Embedding(word_vocab_size, hidden_dim, padding_idx=PAD_ID) if word_vocab_size else None
+        self.pos = PositionalEncoding(hidden_dim, dropout, max_len)
         self.transformer = nn.Transformer(
-            d_model=d_model, nhead=nhead, num_encoder_layers=num_encoder_layers,
-            num_decoder_layers=num_decoder_layers, dim_feedforward=dim_ff,
-            dropout=dropout, batch_first=True, norm_first=True)
-        self.out = nn.Linear(d_model, tgt_vocab)
+            d_model=hidden_dim, nhead=nhead, num_encoder_layers=num_layers, num_decoder_layers=num_layers,
+            dim_feedforward=dim_ff, dropout=dropout, batch_first=True, norm_first=True)
+        self.out = nn.Linear(hidden_dim, tgt_vocab_size)
         for p in self.parameters():
             if p.dim() > 1:
                 nn.init.xavier_uniform_(p)
+        with torch.no_grad():
+            for emb in (self.src_emb, self.tgt_emb, self.word_emb):
+                if emb is not None:
+                    emb.weight[PAD_ID].zero_()
 
-    # ---- pieces -----------------------------------------------------------
-    def encode(self, src):
-        """src: (B, S) -> memory (B, S, D), src padding mask (B, S) [True = pad]."""
-        src_pad = src == self.pad_id
-        x = self.pos(self.src_emb(src) * math.sqrt(self.d_model))
-        return self.transformer.encoder(x, src_key_padding_mask=src_pad), src_pad
+    # ---- pieces -------------------------------------------------------------
+    def encode(self, source_ids, source_word_ids=None):
+        pad = source_ids == PAD_ID
+        x = self.src_emb(source_ids)
+        if self.word_emb is not None and source_word_ids is not None:
+            x = x + self.word_emb(source_word_ids)
+        x = self.pos(x * math.sqrt(self.d_model))
+        return self.transformer.encoder(x, src_key_padding_mask=pad), pad
 
-    def decode(self, tgt_in, memory, src_pad):
-        """tgt_in: (B, T) -> logits (B, T, V). Uses causal + padding masks."""
-        T = tgt_in.size(1)
-        causal = torch.triu(torch.ones(T, T, dtype=torch.bool, device=tgt_in.device), 1)
-        y = self.pos(self.tgt_emb(tgt_in) * math.sqrt(self.d_model))
+    def decode(self, target_in, memory, src_pad):
+        T = target_in.size(1)
+        causal = torch.triu(torch.ones(T, T, dtype=torch.bool, device=target_in.device), 1)
+        y = self.pos(self.tgt_emb(target_in) * math.sqrt(self.d_model))
         h = self.transformer.decoder(
-            y, memory, tgt_mask=causal,
-            tgt_key_padding_mask=tgt_in == self.pad_id,
+            y, memory, tgt_mask=causal, tgt_key_padding_mask=target_in == PAD_ID,
             memory_key_padding_mask=src_pad)
         return self.out(h)
 
-    def forward(self, src, tgt_in):
-        memory, src_pad = self.encode(src)
-        return self.decode(tgt_in, memory, src_pad)
+    def forward(self, source_ids, source_lengths, target_in, source_word_ids=None, teacher_forcing_ratio=1.0):
+        memory, src_pad = self.encode(source_ids, source_word_ids)
+        return self.decode(target_in, memory, src_pad)
 
-    # ---- inference --------------------------------------------------------
+    # ---- inference ----------------------------------------------------------
     @torch.no_grad()
-    def greedy_decode(self, src, sos_id: int, eos_id: int, max_len: int = 100):
-        """Returns (B, <=max_len) token ids (without <sos>); padded with pad_id after <eos>."""
+    def generate(self, source_ids, source_lengths, source_word_ids=None, max_steps=None,
+                 beam_size=1, length_penalty=0.8, no_repeat_ngram_size=0):
+        """no_repeat_ngram_size is accepted for interface compatibility and ignored."""
         was_training = self.training
         self.eval()
-        max_len = min(max_len, self.max_len - 1)
-        memory, src_pad = self.encode(src)
-        B = src.size(0)
-        ys = torch.full((B, 1), sos_id, dtype=torch.long, device=src.device)
-        done = torch.zeros(B, dtype=torch.bool, device=src.device)
-        for _ in range(max_len):
-            nxt = self.decode(ys, memory, src_pad)[:, -1].argmax(-1)
-            nxt = nxt.masked_fill(done, self.pad_id)
-            ys = torch.cat([ys, nxt.unsqueeze(1)], dim=1)
-            done |= nxt == eos_id
+        if max_steps is None:
+            max_steps = int(1.5 * int(source_lengths.max())) + 10
+        max_steps = min(max_steps, self.max_len - 1)
+        memory, src_pad = self.encode(source_ids, source_word_ids)
+        if beam_size <= 1:
+            out = self._greedy(memory, src_pad, max_steps)
+        else:
+            out = self._beam_batch(memory, src_pad, max_steps, beam_size, length_penalty)
+        self.train(was_training)
+        return out
+
+    def _greedy(self, memory, src_pad, max_steps):
+        B, dev = memory.size(0), memory.device
+        ys = torch.full((B, 1), BOS_ID, dtype=torch.long, device=dev)
+        done = torch.zeros(B, dtype=torch.bool, device=dev)
+        for _ in range(max_steps):
+            nxt = self.decode(ys, memory, src_pad)[:, -1].argmax(-1).masked_fill(done, PAD_ID)
+            ys = torch.cat([ys, nxt.unsqueeze(1)], 1)
+            done |= nxt == EOS_ID
             if done.all():
                 break
-        self.train(was_training)
-        return ys[:, 1:]
+        return ys[:, 1:], ~done
+
+    def _beam_batch(self, memory, src_pad, max_steps, beam, lp):
+        seqs, hits = [], []
+        for i in range(memory.size(0)):
+            seq, hit = self._beam_one(memory[i:i + 1], src_pad[i:i + 1], max_steps, beam, lp)
+            seqs.append(seq)
+            hits.append(hit)
+        width = max(len(s) for s in seqs)
+        out = torch.full((len(seqs), width), PAD_ID, dtype=torch.long, device=memory.device)
+        for i, s in enumerate(seqs):
+            out[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=memory.device)
+        return out, torch.tensor(hits, dtype=torch.bool, device=memory.device)
+
+    def _beam_one(self, memory, src_pad, max_steps, beam, lp):
+        dev = memory.device
+        alive = torch.full((1, 1), BOS_ID, dtype=torch.long, device=dev)
+        scores = torch.zeros(1, device=dev)
+        finished = []                                   # (normalised score, token list incl. EOS)
+        for step in range(1, max_steps + 1):
+            k = alive.size(0)
+            logp = self.decode(alive, memory.expand(k, -1, -1), src_pad.expand(k, -1))[:, -1].log_softmax(-1)
+            top_s, top_i = (scores.unsqueeze(1) + logp).flatten().topk(min(2 * beam, logp.numel()))
+            keep_seq, keep_s = [], []
+            for s, idx in zip(top_s.tolist(), top_i.tolist()):
+                b, tok = divmod(idx, logp.size(1))
+                if tok == EOS_ID:
+                    finished.append((s / (step ** lp), alive[b, 1:].tolist() + [EOS_ID]))
+                elif len(keep_seq) < beam:
+                    keep_seq.append(torch.cat([alive[b], torch.tensor([tok], device=dev)]))
+                    keep_s.append(s)
+            if len(finished) >= beam or not keep_seq:
+                break
+            alive, scores = torch.stack(keep_seq), torch.tensor(keep_s, device=dev)
+        if finished:
+            return max(finished, key=lambda x: x[0])[1], False
+        return alive[int(scores.argmax()), 1:].tolist(), True

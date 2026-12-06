@@ -326,41 +326,5 @@ def main():
     print(json.dumps(report, indent=2))
 
 
-def explode_lines(df: pd.DataFrame, limit: int = 0, seed: int = SEED, max_chars: int = 0):
-    """Turn multi-line documents into aligned line pairs (Franco line i <-> Egyptian line i).
-
-    Documents are visited in a seeded random order; a document is skipped if its Franco and
-    Egyptian line counts differ (we can't align it). Stops once `limit` pairs are collected
-    (0 = no limit). Pairs where either side is longer than `max_chars` characters are skipped
-    (0 = keep all). New IDs look like "<docID>_<lineNo>", so train/dev stay disjoint by document.
-    Returns (DataFrame, stats dict).
-    """
-    order = np.random.RandomState(seed).permutation(len(df))
-    ids, fr, eg = df[ID].values, df[FRANCO].values, df[EGYPTIAN].values
-    rows, seen, used, skipped = [], 0, 0, 0
-    for k in order:
-        seen += 1
-        if pd.isna(fr[k]) or pd.isna(eg[k]):
-            skipped += 1
-            continue
-        f_lines, e_lines = str(fr[k]).split("\n"), str(eg[k]).split("\n")
-        if len(f_lines) != len(e_lines):
-            skipped += 1
-            continue
-        added = False
-        for n, (f, e) in enumerate(zip(f_lines, e_lines)):
-            f, e = f.strip(), e.strip()
-            if f and e and (not max_chars or (len(f) <= max_chars and len(e) <= max_chars)):
-                rows.append((f"{ids[k]}_{n}", f, e))
-                added = True
-        used += added
-        if limit and len(rows) >= limit:
-            break
-    if limit:
-        rows = rows[:limit]
-    stats = {"docs_seen": seen, "docs_used": used, "docs_skipped_line_mismatch": skipped, "pairs": len(rows)}
-    return pd.DataFrame(rows, columns=[ID, FRANCO, EGYPTIAN]), stats
-
-
 if __name__ == "__main__":
     main()

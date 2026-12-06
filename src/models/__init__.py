@@ -1,11 +1,10 @@
-"""Model registry so train.py / predict.py can build either architecture by name."""
+"""Model registry so train.py / predict.py can rebuild either architecture from a checkpoint config."""
 
 
-def build_model(model_type: str, **model_args):
-    if model_type == "transformer":
+def model_from_config(config):
+    """Build the RNN Seq2Seq or the Transformer from a saved `model.config` dict."""
+    if config.get("model_type") == "transformer":
         from .transformer import TransformerSeq2Seq
-        return TransformerSeq2Seq(**model_args)
-    if model_type == "rnn":
-        from .rnn import RNNSeq2Seq
-        return RNNSeq2Seq(**model_args)
-    raise ValueError(f"unknown model_type {model_type!r}")
+        return TransformerSeq2Seq(**{k: v for k, v in config.items() if k != "model_type"})
+    from .rnn import Seq2Seq
+    return Seq2Seq(**config)

@@ -1,0 +1,12 @@
+ID,Category,Franco,Egyptian
+E01,elongation_single_word,yaraaaaaaaaaaaaaaaab,يارب
+E02,elongation_baseline,yarab,يارب
+E03,elongation_in_sentence,yaraaaaaaaaaaaaaaaab el emte7an yeb2a sahl,يارب الامتحان يبقى سهل
+E04,elongation_two_words,ana ta3baaaaaaaan awyyyyyyy,أنا تعبان أوي
+N01,25_as_number,3andy 25 sana,عندي ٢٥ سنة
+N02,25_as_letters,eh el 25bar,إيه الأخبار
+N03,25_as_letters_hyphen,eh el-25bar ya gama3a,إيه الأخبار يا جماعة
+N04,25_both_in_one_sentence,sme3t el 25bar? 3andy 25 geneh bas,سمعت الأخبار؟ عندي ٢٥ جنيه بس
+N05,25_alone,25,٢٥
+N06,25_in_time,el sa3a 2:25,الساعة ٢:٢٥
+N07,25_word_then_number,25ooya 3ando 25 sana,أخويا عنده ٢٥ سنة

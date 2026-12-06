@@ -9,7 +9,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from src.evaluate import evaluate_predictions
-from src.models.rnn import Seq2Seq
+from src.models import model_from_config
 from src.preprocessing import normalize_franco_source, normalize_text, strip_emojis
 from src.spans import SPAN_CHAR, load_keep_terms, mask_source_spans, restore_spans
 from src.tokenization import PAD_ID, decode_ids, encode_text, get_tokenizer, invert_vocab
@@ -77,7 +77,7 @@ def split_into_chunks(line, max_chars=180):
 def load_model(path, device="cpu"):
     """Load a Seq2Seq checkpoint together with its source/target vocabularies."""
     saved = torch.load(path, map_location=device, weights_only=True)
-    model = Seq2Seq(**saved["config"]).to(device)
+    model = model_from_config(saved["config"]).to(device)
     model.load_state_dict(saved["state_dict"])
     model.eval()
     return model, saved["src_vocab"], saved["tgt_vocab"], saved["tokenizer_name"], saved

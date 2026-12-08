@@ -74,6 +74,11 @@ def split_into_chunks(line, max_chars=180):
     return chunks
 
 
+def _model_label(config):
+    """Short architecture name for the interactive banner (RNN configs have no model_type, transformers no cell_type)."""
+    return str(config.get("cell_type") or config.get("model_type") or "model").upper()
+
+
 def load_model(path, device="cpu"):
     """Load a Seq2Seq checkpoint together with its source/target vocabularies."""
     saved = torch.load(path, map_location=device, weights_only=True)
@@ -470,7 +475,7 @@ def main():
         return
 
     print(
-        f"Loaded {args.checkpoint} ({saved['config']['cell_type'].upper()}, tok={tok_name}, "
+        f"Loaded {args.checkpoint} ({_model_label(saved['config'])}, tok={tok_name}, "
         f"spans={use_spans}, norm_franco={normalize_franco}, beam={args.beam_size}, "
         f"lp={args.length_penalty}) on {args.device}."
     )

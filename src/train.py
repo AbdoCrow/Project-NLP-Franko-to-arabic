@@ -602,13 +602,21 @@ def _make_loader(encoded_examples, batch_size, shuffle, seed):
 
 
 def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
-                teacher_forcing_ratio=1.0, label_smoothing=0.05):
-    """Run one training epoch with teacher forcing, label smoothing, and gradient clipping."""
+                teacher_forcing_ratio=1.0, label_smoothing=0.05,
+                scaler=None, track_plain_loss=False):
+    """Run one training epoch with teacher forcing, label smoothing, and gradient clipping.
+
+    Opt-in extras (both off by default): `scaler` (a torch.amp.GradScaler) turns on mixed precision;
+    `track_plain_loss` also reports the cross-entropy without label smoothing, which is on the same
+    scale as `evaluate_loss` and so can be compared with validation loss.
+    """
     model.train()
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     started = time.perf_counter()
     total_loss, total_target_tokens, total_tokens = 0.0, 0, 0
+    total_plain_loss = 0.0
+    use_amp = scaler is not None
 
     for _, source_ids, source_lengths, target_ids, source_word_ids in loader:
         source_ids = source_ids.to(device)
@@ -617,13 +625,24 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
             source_word_ids = source_word_ids.to(device)
 
         optimizer.zero_grad(set_to_none=True)
-        logits = model(
-            source_ids,
-            source_lengths,
-            target_ids[:, :-1],
-            source_word_ids=source_word_ids,
-            teacher_forcing_ratio=teacher_forcing_ratio,
-        )
+        if use_amp:
+            with torch.autocast(device_type=device.type, dtype=torch.float16):
+                logits = model(
+                    source_ids,
+                    source_lengths,
+                    target_ids[:, :-1],
+                    source_word_ids=source_word_ids,
+                    teacher_forcing_ratio=teacher_forcing_ratio,
+                )
+            logits = logits.float()
+        else:
+            logits = model(
+                source_ids,
+                source_lengths,
+                target_ids[:, :-1],
+                source_word_ids=source_word_ids,
+                teacher_forcing_ratio=teacher_forcing_ratio,
+            )
         expected = target_ids[:, 1:]
         loss = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
@@ -634,12 +653,25 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
         if not torch.isfinite(loss):
             raise RuntimeError("Encountered non-finite training loss")
 
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
-        optimizer.step()
+        if use_amp:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
+            optimizer.step()
 
         target_count = int(expected.ne(PAD_ID).sum().item())
         total_loss += loss.item() * target_count
+        if track_plain_loss:
+            with torch.no_grad():
+                plain = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)), expected.reshape(-1), ignore_index=PAD_ID
+                )
+            total_plain_loss += plain.item() * target_count
         total_target_tokens += target_count
         total_tokens += target_count + int(source_lengths.sum().item())
         del source_ids, target_ids, source_word_ids, logits, expected, loss
@@ -649,11 +681,14 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     seconds = time.perf_counter() - started
-    return {
+    stats = {
         "train_loss": total_loss / total_target_tokens,
         "train_seconds": seconds,
         "tokens_per_second": total_tokens / max(seconds, 1e-6),
     }
+    if track_plain_loss:
+        stats["train_loss_plain"] = total_plain_loss / total_target_tokens
+    return stats
 
 
 @torch.inference_mode()
@@ -1087,6 +1122,60 @@ def evaluate_generation_with_spans(model, raw_examples, src_vocab, tgt_vocab, de
     return metrics, records
 
 
+def _build_streaming_optimizer(model, lr, weight_decay, no_decay_embeddings=False):
+    """AdamW over all parameters; opt-in `no_decay_embeddings` exempts embeddings, biases and norms from decay."""
+    if not no_decay_embeddings:
+        return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    embedding_ids = {
+        id(module.weight) for module in model.modules() if isinstance(module, torch.nn.Embedding)
+    }
+    decay, no_decay = [], []
+    for param in model.parameters():
+        if not param.requires_grad:
+            continue
+        (no_decay if param.dim() < 2 or id(param) in embedding_ids else decay).append(param)
+    return torch.optim.AdamW(
+        [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
+        lr=lr,
+    )
+
+
+def _average_state_dicts(paths, device):
+    """Average the floating-point tensors of several saved state dicts (others are taken from the last one)."""
+    averaged = None
+    for path in paths:
+        state = torch.load(path, map_location=device, weights_only=True)
+        if averaged is None:
+            averaged = {key: value.clone().double() if value.is_floating_point() else value.clone()
+                        for key, value in state.items()}
+        else:
+            for key, value in state.items():
+                if value.is_floating_point():
+                    averaged[key] += value.double()
+                else:
+                    averaged[key] = value.clone()
+        del state
+    return {
+        key: (value / len(paths)).float() if value.is_floating_point() else value
+        for key, value in averaged.items()
+    }
+
+
+def _dump_val_predictions(records, final_report, train_path, checkpoint_path, log_path):
+    """Write source/reference/prediction rows for error analysis and add length-bucket metrics to the report."""
+    from src.evaluate import evaluate_by_length
+
+    dump_path = Path(train_path).parent / f"{Path(checkpoint_path).stem}_val10k_predictions.jsonl"
+    with dump_path.open("w", encoding="utf-8") as stream:
+        for row in records:
+            stream.write(json.dumps(
+                {key: row.get(key) for key in ("ID", "Franco", "Egyptian", "prediction")},
+                ensure_ascii=False,
+            ) + "\n")
+    final_report["val_10k_greedy_by_length"] = evaluate_by_length(records)
+    _log_line(f"Saved {len(records)} validation predictions to {dump_path}", log_path)
+
+
 def _build_streaming_scheduler(optimizer, scheduler_type, total_steps, warmup_chunks, lr, min_lr):
     if scheduler_type == "cosine":
         min_ratio = min_lr / max(lr, 1e-12)
@@ -1142,8 +1231,23 @@ def fit_streaming(
     skip_test_eval=False,
     model_type="gru",
     nhead=4,
+    num_decoder_layers=None,
+    transformer_word_dim=None,
+    use_amp=False,
+    no_decay_embeddings=False,
+    avg_last=0,
+    early_stop_patience=0,
+    dump_predictions=False,
+    metrics_path=None,
+    run_args=None,
 ):
-    """Stream full-split training in bounded RAM chunks with periodic validation and resume support."""
+    """Stream full-split training in bounded RAM chunks with periodic validation and resume support.
+
+    Everything from `num_decoder_layers` on is opt-in and off by default: transformer decoder depth and
+    word-embedding width, mixed precision, decay-free embeddings, averaging of the last `avg_last`
+    evaluation checkpoints, early stopping on validation loss, a validation prediction dump, a custom
+    report path, and the command-line arguments to record in the log.
+    """
     from src.models import model_from_config
     from src.models.rnn import Seq2Seq
     from src.models.transformer import TransformerSeq2Seq
@@ -1152,6 +1256,8 @@ def fit_streaming(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train_path, val_path = Path(train_path), Path(val_path)
     checkpoint_path, latest_path = Path(checkpoint_path), Path(latest_path)
+    if run_args is not None:
+        _log_line(f"ARGS {json.dumps(run_args, default=str, sort_keys=True)}", log_path)
 
     with train_path.open("r", encoding="utf-8") as stream:
         total_train_lines = sum(1 for _ in stream)
@@ -1173,9 +1279,12 @@ def fit_streaming(
         warmup_chunks = saved.get("warmup_chunks", warmup_chunks)
         min_lr = saved.get("min_lr", min_lr)
         weight_decay = saved.get("weight_decay", weight_decay)
+        # The optimizer's parameter groups and the AMP scaler must match the run being resumed.
+        no_decay_embeddings = saved.get("no_decay_embeddings", no_decay_embeddings)
+        use_amp = saved.get("use_amp", use_amp)
         model = model_from_config(saved["config"]).to(device)
         model.load_state_dict(saved["state_dict"])
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        optimizer = _build_streaming_optimizer(model, lr, weight_decay, no_decay_embeddings)
         scheduler = _build_streaming_scheduler(
             optimizer, scheduler_type, total_steps, warmup_chunks, lr, min_lr
         )
@@ -1207,7 +1316,7 @@ def fit_streaming(
         passthrough_terms = saved.get("passthrough_terms")
         model = model_from_config(saved["config"]).to(device)
         model.load_state_dict(saved["state_dict"])
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        optimizer = _build_streaming_optimizer(model, lr, weight_decay, no_decay_embeddings)
         scheduler = _build_streaming_scheduler(
             optimizer, scheduler_type, total_steps, warmup_chunks, lr, min_lr
         )
@@ -1258,6 +1367,8 @@ def fit_streaming(
                 dim_ff=4 * hidden_dim,
                 dropout=dropout,
                 word_vocab_size=len(src_word_vocab),
+                num_decoder_layers=num_decoder_layers,
+                word_embedding_dim=transformer_word_dim,
             ).to(device)
         else:
             model = Seq2Seq(
@@ -1273,7 +1384,7 @@ def fit_streaming(
                 word_vocab_size=len(src_word_vocab),
                 word_embedding_dim=word_embedding_dim,
             ).to(device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        optimizer = _build_streaming_optimizer(model, lr, weight_decay, no_decay_embeddings)
         scheduler = _build_streaming_scheduler(
             optimizer, scheduler_type, total_steps, warmup_chunks, lr, min_lr
         )
@@ -1281,6 +1392,30 @@ def fit_streaming(
         history = []
         examples_seen = 0
         start_epoch, start_chunk = 1, 0
+
+    # Opt-in extras; with the defaults none of this changes the run.
+    use_amp = bool(use_amp) and device.type == "cuda"
+    scaler = torch.amp.GradScaler(device.type) if use_amp else None
+    if scaler is not None and resume and saved.get("scaler_state_dict"):
+        scaler.load_state_dict(saved["scaler_state_dict"])
+    # Early stopping only looks at evaluations made by this run (a resumed run keeps its own history).
+    early_stop_from = len(history) if (init_from is not None and not resume) else 0
+    avg_dir = checkpoint_path.parent / f"{checkpoint_path.stem}_avg"
+    if avg_last > 0 and not resume and avg_dir.exists():
+        # A fresh run must not average in weights left behind by an earlier run of the same name.
+        for stale in avg_dir.glob("e*_c*.pt"):
+            stale.unlink()
+    extra_latest = {}
+    if no_decay_embeddings:
+        extra_latest["no_decay_embeddings"] = True
+    if use_amp:
+        extra_latest["use_amp"] = True
+    if any((use_amp, no_decay_embeddings, avg_last, early_stop_patience)):
+        _log_line(
+            f"Options: amp={use_amp} | no_decay_embeddings={no_decay_embeddings} | "
+            f"avg_last={avg_last} | early_stop_patience={early_stop_patience}",
+            log_path,
+        )
 
     is_transformer = model.config.get("model_type") == "transformer"
     # The transformer's greedy decode re-runs the decoder over the whole prefix each step,
@@ -1361,7 +1496,8 @@ def fit_streaming(
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             train_stats = train_epoch(
-                model, loader, optimizer, device, label_smoothing=label_smoothing
+                model, loader, optimizer, device, label_smoothing=label_smoothing,
+                scaler=scaler, track_plain_loss=early_stop_patience > 0,
             )
             peak_vram_mb = (
                 torch.cuda.max_memory_reserved(device) / 2**20 if device.type == "cuda" else 0.0
@@ -1391,7 +1527,7 @@ def fit_streaming(
                 if use_spans:
                     val_metrics, _ = evaluate_generation_with_spans(
                         model, val_raw, src_vocab, tgt_vocab, device,
-                        src_word_vocab=src_word_vocab, batch_size=batch_size,
+                        src_word_vocab=src_word_vocab, batch_size=gen_batch_size,
                         beam_size=1, no_repeat_ngram_size=18,
                         extra_terms=passthrough_terms,
                     )
@@ -1411,12 +1547,17 @@ def fit_streaming(
                     **val_metrics,
                     "rss_mb": _rss_mb(),
                 }
+                plain_str = ""
+                if "train_loss_plain" in train_stats:
+                    # Same scale as val_loss (no label smoothing): the gap between them is the overfitting signal.
+                    entry["train_loss_plain"] = train_stats["train_loss_plain"]
+                    plain_str = f" | train_plain={train_stats['train_loss_plain']:.4f}"
                 history.append(entry)
                 _log_line(
                     f"  -> EVAL E{epoch} C{chunk_num}: val_loss={val_loss:.4f} | "
                     f"val_CER={val_metrics['cer']:.4f} | ortho_CER={val_metrics['ortho_cer']:.4f} | "
                     f"val_WER={val_metrics['wer']:.4f} | exact={val_metrics['exact_match']:.2%} | "
-                    f"EOS={val_metrics['eos_rate']:.1%}{span_str} | lr={entry['lr']:.6f}",
+                    f"EOS={val_metrics['eos_rate']:.1%}{span_str}{plain_str} | lr={entry['lr']:.6f}",
                     log_path,
                 )
 
@@ -1446,9 +1587,17 @@ def fit_streaming(
                         ),
                         "history": history,
                         "seed": seed,
+                        **extra_latest,
+                        **({"scaler_state_dict": scaler.state_dict()} if scaler is not None else {}),
                     },
                     latest_path,
                 )
+                if avg_last > 0:
+                    # Keep the last `avg_last` evaluation-time weights for averaging at the end of the run.
+                    avg_dir.mkdir(parents=True, exist_ok=True)
+                    _atomic_torch_save(model.state_dict(), avg_dir / f"e{epoch:03d}_c{chunk_num:05d}.pt")
+                    for stale in sorted(avg_dir.glob("e*_c*.pt"))[:-avg_last]:
+                        stale.unlink()
 
                 if best_val_cer is None or val_metrics["cer"] < best_val_cer:
                     best_val_cer = val_metrics["cer"]
@@ -1475,8 +1624,20 @@ def fit_streaming(
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
 
+                if early_stop_patience > 0:
+                    run_losses = [item["val_loss"] for item in history[early_stop_from:]]
+                    stale_evals = len(run_losses) - 1 - run_losses.index(min(run_losses))
+                    if stale_evals >= early_stop_patience:
+                        _log_line(
+                            f"  -> Early stop at E{epoch} C{chunk_num}: val_loss has not improved for "
+                            f"{stale_evals} evaluations (best={min(run_losses):.4f}, now={val_loss:.4f})",
+                            log_path,
+                        )
+                        stop_early = True
+
             if hit_max:
                 stop_early = True
+            if stop_early:
                 break
         start_chunk = 0
         if stop_early:
@@ -1487,6 +1648,42 @@ def fit_streaming(
 
     best_saved = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(best_saved["state_dict"])
+
+    avg_paths = sorted(avg_dir.glob("e*_c*.pt")) if avg_last > 0 else []
+    if len(avg_paths) > 1:
+        model.load_state_dict(_average_state_dicts(avg_paths, device))
+        if use_spans:
+            avg_metrics, _ = evaluate_generation_with_spans(
+                model, val_raw, src_vocab, tgt_vocab, device,
+                src_word_vocab=src_word_vocab, batch_size=gen_batch_size,
+                beam_size=1, no_repeat_ngram_size=18,
+                extra_terms=passthrough_terms,
+            )
+        else:
+            avg_metrics, _ = evaluate_generation(
+                model, val_enc, tgt_vocab, "char", device, batch_size=gen_batch_size
+            )
+        single_cer = best_saved["metrics"]["cer"]
+        if avg_metrics["cer"] < single_cer:
+            best_saved = {
+                **best_saved,
+                "state_dict": model.state_dict(),
+                "metrics": avg_metrics,
+                "averaged_from": [path.name for path in avg_paths],
+            }
+            _atomic_torch_save(best_saved, checkpoint_path)
+            _log_line(
+                f"Averaged last {len(avg_paths)} checkpoints: val_CER={avg_metrics['cer']:.4f} beats the best "
+                f"single checkpoint ({single_cer:.4f}); saved the averaged weights to {checkpoint_path}",
+                log_path,
+            )
+        else:
+            model.load_state_dict(best_saved["state_dict"])
+            _log_line(
+                f"Averaged last {len(avg_paths)} checkpoints: val_CER={avg_metrics['cer']:.4f} does not beat "
+                f"the best single checkpoint ({single_cer:.4f}); keeping the single checkpoint",
+                log_path,
+            )
     final_report = {
         "checkpoint": str(checkpoint_path),
         "best_epoch": best_saved["epoch"],
@@ -1503,7 +1700,7 @@ def fit_streaming(
         if use_spans:
             val_2k_beam, val_2k_records = evaluate_generation_with_spans(
                 model, val_raw, src_vocab, tgt_vocab, device,
-                src_word_vocab=src_word_vocab, batch_size=batch_size,
+                src_word_vocab=src_word_vocab, batch_size=gen_batch_size,
                 beam_size=4, no_repeat_ngram_size=18,
                 extra_terms=passthrough_terms,
             )
@@ -1514,19 +1711,21 @@ def fit_streaming(
             val_10k_raw = _sample_jsonl_split(val_path, 10000, seed=seed + 99)
             val_10k_greedy, val_10k_records = evaluate_generation_with_spans(
                 model, val_10k_raw, src_vocab, tgt_vocab, device,
-                src_word_vocab=src_word_vocab, batch_size=batch_size,
+                src_word_vocab=src_word_vocab, batch_size=gen_batch_size,
                 beam_size=1, no_repeat_ngram_size=18,
                 extra_terms=passthrough_terms,
             )
             final_report["val_10k_greedy"] = val_10k_greedy
             final_report["val_10k_greedy_slices"] = evaluate_slices(val_10k_records)
             _log_line(f"FINAL Val 10K (Greedy): {json.dumps(val_10k_greedy)}", log_path)
+            if dump_predictions:
+                _dump_val_predictions(val_10k_records, final_report, train_path, checkpoint_path, log_path)
             del val_10k_raw, val_10k_records
             gc.collect()
         else:
             val_2k_beam, val_2k_records = evaluate_generation(
                 model, val_enc, tgt_vocab, "char", device,
-                batch_size=batch_size, beam_size=4, no_repeat_ngram_size=18,
+                batch_size=gen_batch_size, beam_size=4, no_repeat_ngram_size=18,
             )
             final_report["val_2k_beam4"] = val_2k_beam
             final_report["val_2k_beam4_slices"] = evaluate_slices(val_2k_records)
@@ -1543,6 +1742,8 @@ def fit_streaming(
             final_report["val_10k_greedy"] = val_10k_greedy
             final_report["val_10k_greedy_slices"] = evaluate_slices(val_10k_records)
             _log_line(f"FINAL Val 10K (Greedy): {json.dumps(val_10k_greedy)}", log_path)
+            if dump_predictions:
+                _dump_val_predictions(val_10k_records, final_report, train_path, checkpoint_path, log_path)
             del val_10k_raw, val_10k_enc, val_10k_records
             gc.collect()
     else:
@@ -1551,7 +1752,7 @@ def fit_streaming(
             if use_spans:
                 shared_metrics, shared_records = evaluate_generation_with_spans(
                     model, shared_raw, src_vocab, tgt_vocab, device,
-                    src_word_vocab=src_word_vocab, batch_size=batch_size,
+                    src_word_vocab=src_word_vocab, batch_size=gen_batch_size,
                     beam_size=4, no_repeat_ngram_size=18,
                     extra_terms=passthrough_terms,
                 )
@@ -1645,7 +1846,7 @@ def fit_streaming(
 
     report_prefix = "transformer" if is_transformer else "gru"
     report_name = f"{report_prefix}_v2_val_metrics.json" if skip_test_eval else f"{report_prefix}_full_metrics.json"
-    metrics_path = train_path.parent / report_name
+    metrics_path = train_path.parent / report_name if metrics_path is None else Path(metrics_path)
     metrics_path.write_text(json.dumps(final_report, ensure_ascii=False, indent=2), encoding="utf-8")
     _log_line(f"Saved evaluation report to {metrics_path}", log_path)
     return final_report
@@ -1696,6 +1897,24 @@ def main():
                         help="Initialize model weights and vocabs from a checkpoint with a fresh optimizer/schedule")
     parser.add_argument("--max-chunks", type=int, default=None)
     parser.add_argument("--log-file", type=Path, default=None)
+    # Opt-in options. Left at their defaults, training behaves exactly as it did without them.
+    parser.add_argument("--dec-layers", type=int, default=None,
+                        help="Transformer only: decoder layers (default: same as --num-layers)")
+    parser.add_argument("--word-emb-dim", type=int, default=None,
+                        help="Transformer only: word-embedding width, projected up to --hidden-dim "
+                             "(default: --hidden-dim, no projection)")
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--amp", action="store_true", help="Mixed-precision training (CUDA only)")
+    parser.add_argument("--no-decay-embeddings", action="store_true",
+                        help="Apply weight decay to weight matrices only, not embeddings, biases or norms")
+    parser.add_argument("--avg-last", type=int, default=0,
+                        help="Average the last N evaluation checkpoints at the end; kept only if val CER improves")
+    parser.add_argument("--early-stop-patience", type=int, default=0,
+                        help="Stop when val loss has not improved for N evaluations in a row (0 = never)")
+    parser.add_argument("--dump-predictions", action="store_true",
+                        help="With --skip-test-eval: save the val 10K predictions and length-bucket metrics")
+    parser.add_argument("--metrics-file", type=Path, default=None,
+                        help="Where to write the final report (default: the usual name next to the train split)")
     args = parser.parse_args()
 
     if args.prepare_splits:
@@ -1746,6 +1965,17 @@ def main():
             log_path=args.log_file,
             model_type=args.model,
             nhead=args.nhead,
+            label_smoothing=args.label_smoothing,
+            num_decoder_layers=args.dec_layers,
+            transformer_word_dim=args.word_emb_dim,
+            use_amp=args.amp,
+            no_decay_embeddings=args.no_decay_embeddings,
+            avg_last=args.avg_last,
+            early_stop_patience=args.early_stop_patience,
+            dump_predictions=args.dump_predictions,
+            metrics_path=args.metrics_file,
+            # The transformer run's command line was never recorded; log it for transformer runs.
+            run_args=vars(args) if args.model == "transformer" else None,
         )
     else:
         parser.print_help()

@@ -11,12 +11,37 @@ ENCODER_RNNS = {"rnn": nn.RNN, "lstm": nn.LSTM, "gru": nn.GRU}
 DECODER_CELLS = {"rnn": nn.RNNCell, "lstm": nn.LSTMCell, "gru": nn.GRUCell}
 
 
+class MultiScaleConvFrontend(nn.Module):
+    """Lightweight residual multi-scale Conv1D (k=3, k=5) front-end for local Arabizi digraphs/trigraphs."""
+
+    def __init__(self, dim, dropout=0.1):
+        super().__init__()
+        half = dim // 2
+        rem = dim - half
+        self.conv3 = nn.Conv1d(dim, half, kernel_size=3, padding=1)
+        self.conv5 = nn.Conv1d(dim, rem, kernel_size=5, padding=2)
+        self.norm = nn.LayerNorm(dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x, pad_mask=None):
+        # x: [B, S, D]
+        xt = x.transpose(1, 2)
+        c = torch.cat([self.conv3(xt), self.conv5(xt)], dim=1).transpose(1, 2)
+        out = self.norm(x + self.dropout(F.gelu(c)))
+        if pad_mask is not None:
+            out = out.masked_fill(pad_mask.unsqueeze(-1), 0.0)
+        return out
+
+
 class Encoder(nn.Module):
-    """Recurrent encoder supporting embeddings, one-hot inputs, and optional word features."""
+    """Recurrent encoder supporting char/word/char-3gram/meta embeddings, Conv1D front-end, and residual layers."""
 
     def __init__(self, vocab_size, embedding_dim, hidden_dim, cell_type="gru",
                  num_layers=1, bidirectional=True, dropout=0.1, use_one_hot=False,
-                 word_vocab_size=None, word_embedding_dim=64):
+                 word_vocab_size=None, word_embedding_dim=64,
+                 ngram_vocab_size=None, ngram_embedding_dim=64,
+                 char_meta_vocab_size=None, char_meta_dim=16,
+                 conv_frontend=False, residual_layers=False):
         super().__init__()
         if cell_type not in ENCODER_RNNS:
             raise ValueError("cell_type must be 'rnn', 'lstm', or 'gru'")
@@ -27,6 +52,7 @@ class Encoder(nn.Module):
         self.num_layers = num_layers
         self.bidirectional = bidirectional
         self.use_one_hot = use_one_hot
+        self.residual_layers = bool(residual_layers and num_layers > 1)
         self.output_dim = hidden_dim * (2 if bidirectional else 1)
 
         input_dim = vocab_size if use_one_hot else embedding_dim
@@ -37,19 +63,54 @@ class Encoder(nn.Module):
         )
         if self.word_embedding is not None:
             input_dim += word_embedding_dim
-        self.dropout = nn.Dropout(dropout)
 
-        # Avoid cuDNN multi-layer RNN internal dropout (triggers 0xC0000409 on PyTorch 2.11+cu128/Windows);
-        # dropout is still applied to encoder char/word embeddings and all decoder layers/outputs.
-        rnn_dropout = 0.0
-        self.rnn = ENCODER_RNNS[cell_type](
-            input_dim,
-            hidden_dim,
-            num_layers=num_layers,
-            batch_first=True,
-            bidirectional=bidirectional,
-            dropout=rnn_dropout,
+        self.ngram_embedding = (
+            nn.Embedding(ngram_vocab_size, ngram_embedding_dim, padding_idx=PAD_ID)
+            if ngram_vocab_size is not None else None
         )
+        if self.ngram_embedding is not None:
+            input_dim += ngram_embedding_dim
+
+        self.meta_embedding = (
+            nn.Embedding(char_meta_vocab_size, char_meta_dim, padding_idx=PAD_ID)
+            if char_meta_vocab_size is not None else None
+        )
+        if self.meta_embedding is not None:
+            input_dim += char_meta_dim
+
+        self.dropout = nn.Dropout(dropout)
+        self.conv_frontend = MultiScaleConvFrontend(input_dim, dropout=dropout) if conv_frontend else None
+
+        rnn_cls = ENCODER_RNNS[cell_type]
+        if self.residual_layers:
+            # Separate 1-layer RNN modules avoid cuDNN multi-layer dropout crash on Windows while
+            # providing true inter-layer residual connections, LayerNorm, and dropout.
+            self.rnn = None
+            self.rnn_layers = nn.ModuleList([
+                rnn_cls(
+                    input_dim if layer == 0 else self.output_dim,
+                    hidden_dim,
+                    num_layers=1,
+                    batch_first=True,
+                    bidirectional=bidirectional,
+                    dropout=0.0,
+                )
+                for layer in range(num_layers)
+            ])
+            self.layer_norms = nn.ModuleList([nn.LayerNorm(self.output_dim) for _ in range(num_layers)])
+        else:
+            self.rnn_layers = None
+            self.layer_norms = None
+            # Avoid cuDNN multi-layer RNN internal dropout (triggers 0xC0000409 on PyTorch 2.11+cu128/Windows);
+            # dropout is still applied to encoder embeddings and all decoder layers/outputs.
+            self.rnn = rnn_cls(
+                input_dim,
+                hidden_dim,
+                num_layers=num_layers,
+                batch_first=True,
+                bidirectional=bidirectional,
+                dropout=0.0,
+            )
 
         if bidirectional:
             self.bridge_h = nn.Linear(2 * hidden_dim, hidden_dim)
@@ -58,19 +119,32 @@ class Encoder(nn.Module):
             self.bridge_h = None
             self.bridge_c = None
 
-    def _embed(self, source_ids, source_word_ids=None):
+    def _embed(self, source_ids, source_word_ids=None, source_ngram_ids=None, source_meta_ids=None):
         if self.use_one_hot:
             vectors = F.one_hot(source_ids, num_classes=self.vocab_size).float()
-            char_repr = vectors * source_ids.ne(PAD_ID).unsqueeze(-1).float()
+            parts = [vectors * source_ids.ne(PAD_ID).unsqueeze(-1).float()]
         else:
-            char_repr = self.dropout(self.embedding(source_ids))
+            parts = [self.dropout(self.embedding(source_ids))]
 
         if self.word_embedding is not None:
             if source_word_ids is None:
                 raise ValueError("source_word_ids must be provided when word_vocab_size is set")
-            word_repr = self.dropout(self.word_embedding(source_word_ids))
-            return torch.cat([char_repr, word_repr], dim=-1)
-        return char_repr
+            parts.append(self.dropout(self.word_embedding(source_word_ids)))
+
+        if self.ngram_embedding is not None:
+            if source_ngram_ids is None:
+                raise ValueError("source_ngram_ids must be provided when ngram_vocab_size is set")
+            parts.append(self.dropout(self.ngram_embedding(source_ngram_ids)))
+
+        if self.meta_embedding is not None:
+            if source_meta_ids is None:
+                raise ValueError("source_meta_ids must be provided when char_meta_vocab_size is set")
+            parts.append(self.dropout(self.meta_embedding(source_meta_ids)))
+
+        embedded = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+        if self.conv_frontend is not None:
+            embedded = self.conv_frontend(embedded, pad_mask=source_ids.eq(PAD_ID))
+        return embedded
 
     def _merge_directions(self, state_tensor, bridge):
         # Combine forward and backward final states per layer: [2L, B, H] -> [L, B, H].
@@ -79,15 +153,46 @@ class Encoder(nn.Module):
         merged = torch.cat([paired[:, 0], paired[:, 1]], dim=-1)
         return torch.tanh(bridge(merged))
 
-    def forward(self, source_ids, source_lengths, source_word_ids=None):
-        embedded = self._embed(source_ids, source_word_ids)
-        packed = pack_padded_sequence(
-            embedded, source_lengths.cpu(), batch_first=True, enforce_sorted=False
+    def forward(self, source_ids, source_lengths, source_word_ids=None,
+                source_ngram_ids=None, source_meta_ids=None):
+        embedded = self._embed(
+            source_ids,
+            source_word_ids=source_word_ids,
+            source_ngram_ids=source_ngram_ids,
+            source_meta_ids=source_meta_ids,
         )
-        packed_outputs, state = self.rnn(packed)
-        outputs, _ = pad_packed_sequence(
-            packed_outputs, batch_first=True, total_length=source_ids.size(1)
-        )
+        total_len = source_ids.size(1)
+        lengths_cpu = source_lengths.cpu()
+
+        if self.residual_layers:
+            x = embedded
+            pad_mask = source_ids.eq(PAD_ID).unsqueeze(-1)
+            h_states, c_states = [], []
+            for layer_idx, (rnn_layer, norm) in enumerate(zip(self.rnn_layers, self.layer_norms)):
+                packed = pack_padded_sequence(x, lengths_cpu, batch_first=True, enforce_sorted=False)
+                packed_out, layer_state = rnn_layer(packed)
+                layer_out, _ = pad_packed_sequence(packed_out, batch_first=True, total_length=total_len)
+                if layer_idx > 0:
+                    layer_out = norm(layer_out + x)
+                else:
+                    layer_out = norm(layer_out)
+                layer_out = layer_out.masked_fill(pad_mask, 0.0)
+                x = self.dropout(layer_out) if layer_idx < self.num_layers - 1 else layer_out
+                if self.cell_type == "lstm":
+                    h_states.append(layer_state[0])
+                    c_states.append(layer_state[1])
+                else:
+                    h_states.append(layer_state)
+            outputs = x
+            state = (
+                (torch.cat(h_states, dim=0), torch.cat(c_states, dim=0))
+                if self.cell_type == "lstm"
+                else torch.cat(h_states, dim=0)
+            )
+        else:
+            packed = pack_padded_sequence(embedded, lengths_cpu, batch_first=True, enforce_sorted=False)
+            packed_outputs, state = self.rnn(packed)
+            outputs, _ = pad_packed_sequence(packed_outputs, batch_first=True, total_length=total_len)
 
         if self.bidirectional:
             if self.cell_type == "lstm":
@@ -122,11 +227,46 @@ class LuongAttention(nn.Module):
         return context, weights
 
 
+class MultiHeadLuongAttention(nn.Module):
+    """Multi-head scaled dot-product Luong attention returning a single batch-first key tensor."""
+
+    def __init__(self, enc_dim, dec_dim, num_heads=4):
+        super().__init__()
+        if dec_dim % num_heads != 0 or enc_dim % num_heads != 0:
+            raise ValueError(f"enc_dim ({enc_dim}) and dec_dim ({dec_dim}) must be divisible by num_heads ({num_heads})")
+        self.num_heads = num_heads
+        self.enc_dim = enc_dim
+        self.dec_dim = dec_dim
+        self.head_dim = dec_dim // num_heads
+        self.enc_head_dim = enc_dim // num_heads
+        self.W_q = nn.Linear(dec_dim, dec_dim, bias=False)
+        self.W_enc = nn.Linear(enc_dim, dec_dim, bias=False)
+        self.W_out = nn.Linear(enc_dim, enc_dim, bias=False)
+        self.scale = self.head_dim ** -0.5
+
+    def project_encoder(self, encoder_outputs):
+        """Return precomputed keys shaped [B, H, head_dim, S] (batch dim 0 for beam index_select)."""
+        bsz, seq_len, _ = encoder_outputs.shape
+        keys = self.W_enc(encoder_outputs).view(bsz, seq_len, self.num_heads, self.head_dim)
+        return keys.permute(0, 2, 3, 1).contiguous()
+
+    def forward(self, dec_hidden, encoder_outputs, enc_keys_T, src_pad_mask):
+        bsz, seq_len, _ = encoder_outputs.shape
+        q = self.W_q(dec_hidden).view(bsz, self.num_heads, 1, self.head_dim)
+        scores = torch.matmul(q, enc_keys_T).squeeze(2) * self.scale  # [B, H, S]
+        scores = scores.masked_fill(src_pad_mask.unsqueeze(1), float("-inf"))
+        weights = torch.softmax(scores, dim=-1)  # [B, H, S]
+        vals = encoder_outputs.view(bsz, seq_len, self.num_heads, self.enc_head_dim).transpose(1, 2)  # [B, H, S, E/H]
+        ctx = torch.matmul(weights.unsqueeze(2), vals).squeeze(2).reshape(bsz, self.enc_dim)
+        return self.W_out(ctx), weights.mean(dim=1)
+
+
 class Decoder(nn.Module):
-    """Input-feeding recurrent cell decoder with Luong attention."""
+    """Input-feeding recurrent cell decoder with single- or multi-head Luong attention."""
 
     def __init__(self, vocab_size, embedding_dim, hidden_dim, enc_dim,
-                 cell_type="gru", num_layers=1, dropout=0.1, use_one_hot=False):
+                 cell_type="gru", num_layers=1, dropout=0.1, use_one_hot=False,
+                 residual_layers=False, num_attn_heads=1):
         super().__init__()
         if cell_type not in DECODER_CELLS:
             raise ValueError("cell_type must be 'rnn', 'lstm', or 'gru'")
@@ -135,17 +275,25 @@ class Decoder(nn.Module):
         self.cell_type = cell_type
         self.num_layers = num_layers
         self.use_one_hot = use_one_hot
+        self.residual_layers = bool(residual_layers and num_layers > 1)
 
         token_dim = vocab_size if use_one_hot else embedding_dim
         self.embedding = None if use_one_hot else nn.Embedding(vocab_size, embedding_dim, padding_idx=PAD_ID)
         self.dropout = nn.Dropout(dropout)
-        self.attention = LuongAttention(enc_dim, hidden_dim)
+        if num_attn_heads and num_attn_heads > 1:
+            self.attention = MultiHeadLuongAttention(enc_dim, hidden_dim, num_heads=num_attn_heads)
+        else:
+            self.attention = LuongAttention(enc_dim, hidden_dim)
 
         cell_cls = DECODER_CELLS[cell_type]
         self.cells = nn.ModuleList([
             cell_cls(token_dim + enc_dim if layer == 0 else hidden_dim, hidden_dim)
             for layer in range(num_layers)
         ])
+        self.layer_norms = (
+            nn.ModuleList([nn.LayerNorm(hidden_dim) for _ in range(num_layers)])
+            if self.residual_layers else None
+        )
         self.output_proj = nn.Linear(hidden_dim + enc_dim, vocab_size)
 
     def init_state(self, encoder_state):
@@ -176,8 +324,11 @@ class Decoder(nn.Module):
         next_state = []
         for layer, cell in enumerate(self.cells):
             layer_state = cell(x, state[layer])
-            next_state.append(layer_state)
             h_out = layer_state[0] if self.cell_type == "lstm" else layer_state
+            if self.residual_layers:
+                h_out = self.layer_norms[layer](h_out + x if layer > 0 else h_out)
+                layer_state = (h_out, layer_state[1]) if self.cell_type == "lstm" else h_out
+            next_state.append(layer_state)
             x = self.dropout(h_out) if layer < self.num_layers - 1 else h_out
 
         step_features = torch.cat([self.dropout(h_out), context], dim=-1)
@@ -190,7 +341,10 @@ class Seq2Seq(nn.Module):
     def __init__(self, src_vocab_size, tgt_vocab_size, cell_type="gru",
                  embedding_dim=128, hidden_dim=256, num_layers=1,
                  bidirectional=True, dropout=0.1, use_one_hot=False,
-                 word_vocab_size=None, word_embedding_dim=64):
+                 word_vocab_size=None, word_embedding_dim=64,
+                 ngram_vocab_size=None, ngram_embedding_dim=64,
+                 char_meta_vocab_size=None, char_meta_dim=16,
+                 conv_frontend=False, residual_layers=False, num_attn_heads=1):
         super().__init__()
         if cell_type not in ENCODER_RNNS:
             raise ValueError("cell_type must be 'rnn', 'lstm', or 'gru'")
@@ -208,21 +362,46 @@ class Seq2Seq(nn.Module):
             "word_vocab_size": word_vocab_size,
             "word_embedding_dim": word_embedding_dim,
         }
+        # Only add new v5 keys when active so legacy checkpoints keep identical config layout.
+        if ngram_vocab_size is not None:
+            self.config["ngram_vocab_size"] = ngram_vocab_size
+            self.config["ngram_embedding_dim"] = ngram_embedding_dim
+        if char_meta_vocab_size is not None:
+            self.config["char_meta_vocab_size"] = char_meta_vocab_size
+            self.config["char_meta_dim"] = char_meta_dim
+        if conv_frontend:
+            self.config["conv_frontend"] = True
+        if residual_layers:
+            self.config["residual_layers"] = True
+        if num_attn_heads and num_attn_heads > 1:
+            self.config["num_attn_heads"] = num_attn_heads
+
         self.encoder = Encoder(
             src_vocab_size, embedding_dim, hidden_dim,
             cell_type=cell_type, num_layers=num_layers,
             bidirectional=bidirectional, dropout=dropout, use_one_hot=use_one_hot,
             word_vocab_size=word_vocab_size, word_embedding_dim=word_embedding_dim,
+            ngram_vocab_size=ngram_vocab_size, ngram_embedding_dim=ngram_embedding_dim,
+            char_meta_vocab_size=char_meta_vocab_size, char_meta_dim=char_meta_dim,
+            conv_frontend=conv_frontend, residual_layers=residual_layers,
         )
         self.decoder = Decoder(
             tgt_vocab_size, embedding_dim, hidden_dim, self.encoder.output_dim,
             cell_type=cell_type, num_layers=num_layers,
             dropout=dropout, use_one_hot=use_one_hot,
+            residual_layers=residual_layers, num_attn_heads=num_attn_heads,
         )
 
     def forward(self, source_ids, source_lengths, target_input_ids,
-                source_word_ids=None, teacher_forcing_ratio=1.0):
-        encoder_outputs, enc_state = self.encoder(source_ids, source_lengths, source_word_ids)
+                source_word_ids=None, source_ngram_ids=None, source_meta_ids=None,
+                teacher_forcing_ratio=1.0):
+        encoder_outputs, enc_state = self.encoder(
+            source_ids,
+            source_lengths,
+            source_word_ids=source_word_ids,
+            source_ngram_ids=source_ngram_ids,
+            source_meta_ids=source_meta_ids,
+        )
         enc_keys_T = self.decoder.attention.project_encoder(encoder_outputs)
         src_pad_mask = source_ids.eq(PAD_ID)
         state = self.decoder.init_state(enc_state)
@@ -441,7 +620,8 @@ class Seq2Seq(nn.Module):
         return out_tensor, torch.tensor(hit_limits, dtype=torch.bool, device=device)
 
     @torch.inference_mode()
-    def generate(self, source_ids, source_lengths, source_word_ids=None, max_steps=None,
+    def generate(self, source_ids, source_lengths, source_word_ids=None,
+                 source_ngram_ids=None, source_meta_ids=None, max_steps=None,
                  beam_size=1, length_penalty=0.8, no_repeat_ngram_size=0):
         """Greedy or beam-search decoding from <bos>; return predicted IDs and decode-limit flags."""
         if max_steps is None:
@@ -454,7 +634,13 @@ class Seq2Seq(nn.Module):
             raise ValueError("length_penalty must be non-negative")
 
         self.eval()
-        encoder_outputs, enc_state = self.encoder(source_ids, source_lengths, source_word_ids)
+        encoder_outputs, enc_state = self.encoder(
+            source_ids,
+            source_lengths,
+            source_word_ids=source_word_ids,
+            source_ngram_ids=source_ngram_ids,
+            source_meta_ids=source_meta_ids,
+        )
         enc_keys_T = self.decoder.attention.project_encoder(encoder_outputs)
         src_pad_mask = source_ids.eq(PAD_ID)
         state = self.decoder.init_state(enc_state)

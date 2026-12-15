@@ -1616,6 +1616,8 @@ def fit_streaming(
     ema_decay=0.0,
     max_tokens_per_batch=None,
     apply_smart_lowercase=None,
+    save_each_epoch=False,
+    max_hours=None,
 ):
     """Stream full-split training in bounded RAM chunks with periodic validation and resume support.
 
@@ -1879,6 +1881,7 @@ def fit_streaming(
 
     processed_chunks = 0
     stop_early = False
+    run_started = time.perf_counter()
     for epoch in range(start_epoch, epochs + 1):
         for chunk_num, raw_chunk in enumerate(iter_jsonl_chunks(train_path, chunk_size), start=1):
             if epoch == start_epoch and chunk_num <= start_chunk:
@@ -1957,7 +1960,11 @@ def fit_streaming(
             )
 
             hit_max = max_chunks is not None and processed_chunks >= max_chunks
-            if chunk_num % eval_every_chunks == 0 or chunk_num == total_chunks or hit_max:
+            hit_time_cap = (
+                max_hours is not None and max_hours > 0
+                and (time.perf_counter() - run_started) >= max_hours * 3600.0
+            )
+            if chunk_num % eval_every_chunks == 0 or chunk_num == total_chunks or hit_max or hit_time_cap:
                 if ema is not None:
                     ema.apply_to(model)
                 val_loss = evaluate_loss(model, val_loader, device)
@@ -1973,7 +1980,8 @@ def fit_streaming(
                     span_str = f" | spans={val_metrics['protected_span_exact_rate']:.1%}"
                 else:
                     val_metrics, _ = evaluate_generation(
-                        model, val_enc, tgt_vocab, "char", device, batch_size=gen_batch_size
+                        model, val_enc, tgt_vocab, "char", device, batch_size=gen_batch_size,
+                        no_repeat_ngram_size=18,
                     )
                     span_str = ""
                 eval_state_dict = {k: v.detach().clone() for k, v in model.state_dict().items()}
@@ -2042,33 +2050,64 @@ def fit_streaming(
                     for stale in sorted(avg_dir.glob("e*_c*.pt"))[:-avg_last]:
                         stale.unlink()
 
+                prev_best_cer = best_val_cer
+                ckpt_payload = {
+                    "config": model.config,
+                    "state_dict": eval_state_dict,
+                    "src_vocab": src_vocab,
+                    "tgt_vocab": tgt_vocab,
+                    "tokenizer_name": "char",
+                    "src_word_vocab": src_word_vocab,
+                    "use_spans": use_spans,
+                    "normalize_franco": normalize_franco,
+                    "passthrough_terms": passthrough_terms,
+                    "epoch": epoch,
+                    "chunk": chunk_num,
+                    "metrics": val_metrics,
+                    "history": history,
+                    "seed": seed,
+                }
+                if src_ngram_vocab is not None:
+                    ckpt_payload["src_ngram_vocab"] = src_ngram_vocab
+                if use_char_meta:
+                    ckpt_payload["use_char_meta"] = True
+                if apply_smart_lowercase:
+                    ckpt_payload["apply_smart_lowercase"] = True
+
                 if best_val_cer is None or val_metrics["cer"] < best_val_cer:
                     best_val_cer = val_metrics["cer"]
-                    best_payload = {
-                        "config": model.config,
-                        "state_dict": eval_state_dict,
-                        "src_vocab": src_vocab,
-                        "tgt_vocab": tgt_vocab,
-                        "tokenizer_name": "char",
-                        "src_word_vocab": src_word_vocab,
-                        "use_spans": use_spans,
-                        "normalize_franco": normalize_franco,
-                        "passthrough_terms": passthrough_terms,
-                        "epoch": epoch,
-                        "chunk": chunk_num,
-                        "metrics": val_metrics,
-                        "history": history,
-                        "seed": seed,
-                    }
-                    if src_ngram_vocab is not None:
-                        best_payload["src_ngram_vocab"] = src_ngram_vocab
-                    if use_char_meta:
-                        best_payload["use_char_meta"] = True
-                    _atomic_torch_save(best_payload, checkpoint_path)
+                    _atomic_torch_save(ckpt_payload, checkpoint_path)
                     _log_line(f"  -> Saved new best checkpoint ({checkpoint_path}) CER={best_val_cer:.4f}", log_path)
-                del eval_state_dict
+
+                if save_each_epoch and (chunk_num == total_chunks or hit_time_cap):
+                    cer_now = val_metrics["cer"]
+                    is_higher = prev_best_cer is not None and cer_now > prev_best_cer
+                    ep_tag = f"ep{epoch}" if chunk_num == total_chunks else f"ep{epoch}_c{chunk_num}"
+                    suffix = f"higher_cer_{cer_now:.4f}" if is_higher else f"cer_{cer_now:.4f}"
+                    ep_path = checkpoint_path.parent / f"{checkpoint_path.stem}_{ep_tag}_{suffix}.pt"
+                    _atomic_torch_save(ckpt_payload, ep_path)
+                    if is_higher:
+                        _log_line(
+                            f"  -> Saved epoch snapshot ({ep_path}) | HIGHER CER: {cer_now:.4f} ({cer_now:.2%}) "
+                            f"vs best {prev_best_cer:.4f} ({prev_best_cer:.2%}, +{cer_now - prev_best_cer:.4f})",
+                            log_path,
+                        )
+                    else:
+                        _log_line(
+                            f"  -> Saved epoch snapshot ({ep_path}) | CER={cer_now:.4f} ({cer_now:.2%})",
+                            log_path,
+                        )
+                del ckpt_payload, eval_state_dict
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
+
+                if hit_time_cap:
+                    elapsed_h = (time.perf_counter() - run_started) / 3600.0
+                    _log_line(
+                        f"  -> Reached --max-hours cap ({elapsed_h:.2f}h >= {max_hours:.2f}h) at E{epoch} C{chunk_num}; stopping cleanly.",
+                        log_path,
+                    )
+                    stop_early = True
 
                 if early_stop_patience > 0:
                     run_losses = [item["val_loss"] for item in history[early_stop_from:]]
@@ -2393,6 +2432,10 @@ def main():
     parser.add_argument("--attn-heads", type=int, default=1, help="Number of Luong attention heads (1=classic, 4=multi-head)")
     parser.add_argument("--ema-decay", type=float, default=0.0, help="EMA weight decay (e.g. 0.999; 0 disables EMA)")
     parser.add_argument("--max-tokens-per-batch", type=int, default=None, help="Dynamic token-budget batching cap")
+    parser.add_argument("--save-each-epoch", action="store_true",
+                        help="Save a separate checkpoint in checkpoint dir after each epoch and flag higher CER")
+    parser.add_argument("--max-hours", type=float, default=None,
+                        help="Optional wall-clock training budget in hours; stops cleanly after current chunk")
     args = parser.parse_args()
 
     if args.prepare_splits:
@@ -2463,6 +2506,8 @@ def main():
             num_attn_heads=args.attn_heads,
             ema_decay=args.ema_decay,
             max_tokens_per_batch=args.max_tokens_per_batch,
+            save_each_epoch=args.save_each_epoch,
+            max_hours=args.max_hours,
             # The transformer run's command line was never recorded; log it for transformer runs.
             run_args=vars(args) if args.model == "transformer" else None,
         )

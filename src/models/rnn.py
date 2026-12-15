@@ -183,7 +183,9 @@ class Encoder(nn.Module):
                     c_states.append(layer_state[1])
                 else:
                     h_states.append(layer_state)
-            outputs = x
+            # Match RNN autocast dtype once here so nn.LayerNorm's FP32 output doesn't force
+            # per-step FP32->FP16 copies of encoder_outputs across all decoder attention steps.
+            outputs = x.to(h_states[-1].dtype)
             state = (
                 (torch.cat(h_states, dim=0), torch.cat(c_states, dim=0))
                 if self.cell_type == "lstm"
@@ -337,7 +339,7 @@ class Decoder(nn.Module):
             next_state.append(layer_state)
             h_out = layer_state[0] if self.cell_type == "lstm" else layer_state
             if self.residual_layers:
-                h_out = self.layer_norms[layer](h_out + x if layer > 0 else h_out)
+                h_out = self.layer_norms[layer](h_out + x if layer > 0 else h_out).to(h_out.dtype)
             x = self.dropout(h_out) if layer < self.num_layers - 1 else h_out
 
         step_features = torch.cat([self.dropout(h_out), context], dim=-1)

@@ -347,9 +347,88 @@ class DecodingUnitTests(unittest.TestCase):
                 src_ngram_vocab=saved["src_ngram_vocab"],
                 use_char_meta=saved["use_char_meta"],
                 normalize_franco=saved["normalize_franco"],
+                apply_smart_lowercase=saved.get("apply_smart_lowercase", saved["normalize_franco"]),
                 beam_size=2,
             )
             self.assertIn("\n\n", pred["text"])
+
+            # Non-skip evaluation path must also work cleanly with v5 ngram + char-meta features!
+            test_path = root / "dev_segments.jsonl"
+            shared_path = root / "shared_test.jsonl"
+            for path in (test_path, shared_path):
+                with path.open("w", encoding="utf-8") as stream:
+                    for row in rows[:6]:
+                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            report = fit_streaming(
+                train_path=train_path,
+                val_path=val_path,
+                test_path=test_path,
+                shared_test_path=shared_path,
+                checkpoint_path=best_ckpt,
+                latest_path=latest_ckpt,
+                epochs=1,
+                chunk_size=24,
+                eval_every_chunks=1,
+                val_monitor_size=8,
+                batch_size=8,
+                hidden_dim=16,
+                num_layers=2,
+                embedding_dim=8,
+                word_embedding_dim=8,
+                char_min_freq=1,
+                word_min_freq=1,
+                word_max_size=64,
+                use_spans=False,
+                use_char_ngrams=True,
+                ngram_min_freq=1,
+                ngram_max_size=128,
+                ngram_embedding_dim=8,
+                use_char_meta=True,
+                char_meta_dim=8,
+                conv_frontend=True,
+                residual_layers=True,
+                num_attn_heads=4,
+                ema_decay=0.999,
+                max_chunks=None,
+                skip_test_eval=False,
+            )
+            self.assertIn("shared_2k_test", report)
+            self.assertIn("full_test", report)
+
+    def test_ema_warmup_and_predict_dash_chunking_parity(self):
+        from src.predict import split_into_chunks
+        from src.train import ModelEMA
+
+        # EMA warmup ramps smoothly from 2/11 toward target decay and persists num_updates.
+        m = nn.Linear(4, 2, bias=False)
+        with torch.no_grad():
+            m.weight.zero_()
+        ema = ModelEMA(m, decay=0.999)
+        with torch.no_grad():
+            m.weight.fill_(1.0)
+        ema.update(m)
+        self.assertEqual(ema.num_updates, 1)
+        self.assertAlmostEqual(ema.effective_decay(), 2.0 / 11.0, places=6)
+        # First update moves ~81.8% toward trained weights instead of 0.1%!
+        self.assertAlmostEqual(float(ema.shadow["weight"].mean().item()), 9.0 / 11.0, places=5)
+        state = ema.state_dict()
+        ema2 = ModelEMA(m, decay=0.5)
+        ema2.load_state_dict(state)
+        self.assertEqual(ema2.num_updates, 1)
+        self.assertAlmostEqual(ema2.decay, 0.999)
+
+        # split_into_chunks splits at inline " - " dialogue boundaries without breaking hyphenated words.
+        dialogue = "- Ana raye7 bel-markez delwa2ty - W ana kaman gay ma3ak bokra - Tamam yalla beena"
+        chunks = split_into_chunks(dialogue, max_chars=40)
+        self.assertEqual(
+            chunks,
+            [
+                "- Ana raye7 bel-markez delwa2ty",
+                "- W ana kaman gay ma3ak bokra",
+                "- Tamam yalla beena",
+            ],
+        )
+        self.assertEqual(" ".join(chunks), dialogue)
 
 
 @unittest.skipUnless(

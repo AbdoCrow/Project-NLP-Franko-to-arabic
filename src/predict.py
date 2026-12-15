@@ -43,8 +43,8 @@ def _split_long_span(text, sep_pattern, max_chars):
     return grouped
 
 
-def split_into_chunks(line, max_chars=180):
-    """Split long paragraphs on sentence, clause, then word boundaries to match training lengths."""
+def split_into_chunks(line, max_chars=260):
+    """Split long paragraphs on sentence/dialogue-turn (' - '), clause, then word boundaries."""
     line = normalize_text(line)
     if not line:
         return []
@@ -52,7 +52,8 @@ def split_into_chunks(line, max_chars=180):
         return [line]
 
     chunks = []
-    for sent_group in _split_long_span(line, r"(?<=[.!?؟])\s+", max_chars):
+    # Split on sentence-ending punctuation OR inline dialogue turn boundaries (" - ") while keeping "- " attached.
+    for sent_group in _split_long_span(line, r"(?<=[.!?؟])\s+|\s+(?=-\s)", max_chars):
         if len(sent_group) <= max_chars:
             chunks.append(sent_group)
             continue
@@ -288,23 +289,25 @@ def _prepare_inference_line(line, normalize_franco=False, preserve_raw_case=Fals
 
 def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
                  src_word_vocab=None, src_ngram_vocab=None, use_char_meta=False,
-                 max_steps=None, chunk_chars=180,
+                 max_steps=None, chunk_chars=260,
                  use_spans=False, preserve_english=False, preserve_english_words=False,
                  extra_terms=None, beam_size=1, length_penalty=0.8,
-                 no_repeat_ngram_size=18, normalize_franco=False, postprocess_q5_q6=True):
+                 no_repeat_ngram_size=18, normalize_franco=False,
+                 apply_smart_lowercase=None, postprocess_q5_q6=True):
     """Transliterate a single- or multi-line Franco string while preserving exact newline structure (Q4/Q9)."""
     normalized_breaks = text.replace(r"\n", "\n").replace("\r\n", "\n").replace("\r", "\n")
     raw_lines = [normalize_text(line) for line in normalized_breaks.split("\n")]
     if not any(raw_lines):
         raise ValueError("Enter non-empty Franco text")
 
+    do_smart_lower = bool(normalize_franco) if apply_smart_lowercase is None else bool(apply_smart_lowercase)
     # Preserve raw casing pre-smart-lowercase when use_char_meta=True (1-to-1 length invariant).
     raw_cased_lines = [
         _prepare_inference_line(line, normalize_franco=normalize_franco, preserve_raw_case=True)
         for line in raw_lines
     ]
     prepared_lines = [
-        smart_lowercase_franco(line) if normalize_franco else line
+        smart_lowercase_franco(line) if do_smart_lower else line
         for line in raw_cased_lines
     ]
     if not any(prepared_lines):
@@ -389,13 +392,15 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
 
 def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
                   src_word_vocab=None, src_ngram_vocab=None, use_char_meta=False,
-                  max_steps=None, batch_size=64, chunk_chars=180,
+                  max_steps=None, batch_size=64, chunk_chars=260,
                   use_spans=False, preserve_english=False, preserve_english_words=False,
                   extra_terms=None, beam_size=1, length_penalty=0.8,
-                  no_repeat_ngram_size=18, normalize_franco=False, postprocess_q5_q6=True):
+                  no_repeat_ngram_size=18, normalize_franco=False,
+                  apply_smart_lowercase=None, postprocess_q5_q6=True):
     """Transliterate a list of Franco strings efficiently."""
     if not texts:
         return []
+    do_smart_lower = bool(normalize_franco) if apply_smart_lowercase is None else bool(apply_smart_lowercase)
     prepared_all = None
     raw_cased_all = None
     if not use_spans:
@@ -404,7 +409,7 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
             for t in texts
         ]
         prepared_all = [
-            smart_lowercase_franco(t) if normalize_franco else t
+            smart_lowercase_franco(t) if do_smart_lower else t
             for t in raw_cased_all
         ]
     if use_spans or any(
@@ -421,6 +426,7 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
                 beam_size=beam_size, length_penalty=length_penalty,
                 no_repeat_ngram_size=no_repeat_ngram_size,
                 normalize_franco=normalize_franco,
+                apply_smart_lowercase=apply_smart_lowercase,
                 postprocess_q5_q6=postprocess_q5_q6,
             )
             for t in texts
@@ -489,7 +495,7 @@ def main():
     parser.add_argument("--text", type=str, help="Single Franco sentence to transliterate")
     parser.add_argument("--csv", type=Path, help="CSV file with ID, Franco (and optional Egyptian) columns")
     parser.add_argument("--output", type=Path, help="Optional CSV path to write or append predictions")
-    parser.add_argument("--chunk-chars", type=int, default=180)
+    parser.add_argument("--chunk-chars", type=int, default=260)
     parser.add_argument("--beam-size", type=int, default=4)
     parser.add_argument("--length-penalty", type=float, default=0.8)
     parser.add_argument("--no-repeat-ngram", type=int, default=18)
@@ -510,6 +516,7 @@ def main():
     use_char_meta = saved.get("use_char_meta", False)
     use_spans = saved.get("use_spans", False)
     normalize_franco = saved.get("normalize_franco", False)
+    apply_smart_lowercase = saved.get("apply_smart_lowercase", normalize_franco)
     extra_terms = load_keep_terms(
         keep_terms=args.keep_terms,
         keep_terms_file=args.keep_terms_file,
@@ -527,6 +534,7 @@ def main():
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
             normalize_franco=normalize_franco,
+            apply_smart_lowercase=apply_smart_lowercase,
         )
         print("Franco :", args.text)
         print("Arabic :", result["text"])
@@ -556,6 +564,7 @@ def main():
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
             normalize_franco=normalize_franco,
+            apply_smart_lowercase=apply_smart_lowercase,
         )
         for row, pred in zip(rows, preds):
             print(
@@ -605,6 +614,7 @@ def main():
             length_penalty=args.length_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
             normalize_franco=normalize_franco,
+            apply_smart_lowercase=apply_smart_lowercase,
         )
         print("Arabic>", result["text"])
         if result["early_eos_detected"] or result["span_mismatch"]:

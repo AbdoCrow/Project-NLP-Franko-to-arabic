@@ -308,6 +308,21 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(lowered, "portsaid w el-sisi w zamalek 100%?")
         self.assertEqual(len(cased), len(lowered))
 
+        # Glued Franco prefix before comma-separated thousands (w150,000 <-> و150,000) is accepted.
+        _, tgt_glued, _, rej_glued = clean_dataset_pair(
+            "ben 100,000 w150,000 dolar", "بين 100,000 و150,000 دولار"
+        )
+        self.assertFalse(rej_glued)
+        self.assertEqual(tgt_glued, "بين ١٠٠،٠٠٠ و١٥٠،٠٠٠ دولار")
+
+        # Stripping leading Arabic words from Franco also cleans orphan leading comma/colon on both sides.
+        s_lead, t_lead, _, rej_lead = clean_dataset_pair(
+            "يا جدعان، ana shoft el5abar elnaharda", "يا جدعان، أنا شفت الخبر النهاردة"
+        )
+        self.assertFalse(rej_lead)
+        self.assertEqual(s_lead, "ana shoft el5abar elnaharda")
+        self.assertEqual(t_lead, "أنا شفت الخبر النهاردة")
+
 
 class AlignmentAndDedupTests(unittest.TestCase):
     def test_aligned_pairs_recovers_extra_blank_lines(self):

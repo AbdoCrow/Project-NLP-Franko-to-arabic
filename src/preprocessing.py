@@ -50,10 +50,10 @@ _ARABIC_INDIC_DIGITS = re.compile(r"[\u0660-\u0669\u06F0-\u06F9]")
 _ANY_DECIMAL_FAST = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]")
 _ANY_NUMBER = regex.compile(r"\p{Nd}+(?:[,،\u066C]\p{Nd}{3}(?!\p{Nd}))*")
 _STANDALONE_NUMBER = regex.compile(
-    r"(?<![\p{L}\p{N}'\u2019\u2032])\p{Nd}+(?:[,،\u066C]\p{Nd}{3}(?!\p{Nd}))*(?![\p{L}\p{N}'\u2019\u2032])"
+    r"(?<![\p{L}\p{N}'\u2019\u2032])(?<!\p{Nd}[,،\u066C])\p{Nd}+(?:[,،\u066C]\p{Nd}{3}(?!\p{Nd}))*(?![\p{L}\p{N}'\u2019\u2032])"
 )
 _FRANCO_GLUED_PREFIX_NUMBER = re.compile(
-    r"(?<![A-Za-z0-9'\u2019\u2032])(?:w|b|f|l|el|al|wel|bel|fel|lel|s|j)([0-9]+)(?![A-Za-z0-9'\u2019\u2032])",
+    r"(?<![A-Za-z0-9'\u2019\u2032])(?:w|b|f|l|el|al|wel|bel|fel|lel|s|j)([0-9]+(?:,[0-9]{3})*)(?![A-Za-z0-9'\u2019\u2032])",
     re.IGNORECASE,
 )
 _DATE_LIKE = re.compile(r"(?<!\d)\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?!\d)")
@@ -318,7 +318,10 @@ def _has_llm_boilerplate(text):
     return _LLM_BOILERPLATE_RE.search(text) is not None
 
 
-def _cleanup_after_token_strip(text):
+_LEADING_ORPHAN_PUNCT_RE = re.compile(r"^[,،;:؛]+\s*")
+
+
+def _cleanup_after_token_strip(text, had_leading_punct=False):
     """Collapse leftover empty brackets, dangling punctuation pairs, and extra spaces after paired removal."""
     prev = None
     while text != prev:
@@ -327,6 +330,8 @@ def _cleanup_after_token_strip(text):
         text = _DANGLING_PUNCT_PAIR_RE.sub(r"\2", text)
         text = _SPACE_BEFORE_CLOSER_RE.sub(r"\1", text)
         text = _SPACE_AFTER_OPENER_RE.sub(r"\1", text)
+        if not had_leading_punct:
+            text = _LEADING_ORPHAN_PUNCT_RE.sub("", text)
         text = " ".join(text.split())
     return text
 
@@ -384,8 +389,8 @@ def remove_matched_arabic_from_franco(source, target):
             removed += 1
 
     if removed:
-        new_src = _cleanup_after_token_strip(new_src)
-        new_tgt = _cleanup_after_token_strip(new_tgt)
+        new_src = _cleanup_after_token_strip(new_src, had_leading_punct=bool(_LEADING_ORPHAN_PUNCT_RE.match(source)))
+        new_tgt = _cleanup_after_token_strip(new_tgt, had_leading_punct=bool(_LEADING_ORPHAN_PUNCT_RE.match(target)))
     return new_src, new_tgt, removed
 
 
@@ -455,8 +460,8 @@ def remove_matched_latin_from_egyptian(source, target):
             removed += 1
 
     if removed:
-        new_src = _cleanup_after_token_strip(new_src)
-        new_tgt = _cleanup_after_token_strip(new_tgt)
+        new_src = _cleanup_after_token_strip(new_src, had_leading_punct=bool(_LEADING_ORPHAN_PUNCT_RE.match(source)))
+        new_tgt = _cleanup_after_token_strip(new_tgt, had_leading_punct=bool(_LEADING_ORPHAN_PUNCT_RE.match(target)))
     return new_src, new_tgt, removed
 
 

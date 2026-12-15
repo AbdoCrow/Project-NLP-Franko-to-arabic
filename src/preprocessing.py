@@ -65,6 +65,11 @@ _HTML_MARKUP = re.compile(
 _PHONE_NUMBER = re.compile(r"(?<!\w)\+\d{1,3}(?:[\s-]?\d){6,}(?!\w)")
 _WIKI_EDIT_EG_RE = re.compile(r"\[\s*تعديل(?:\s*\|\s*تعديل المصدر)?\s*\]")
 _WIKI_EDIT_FR_RE = re.compile(r"\[\s*(?:t3dyl(?:\s*\|\s*t3dyl\s+almasdr)?|edit)\s*\]", re.IGNORECASE)
+_LLM_BOILERPLATE_RE = re.compile(
+    r"(?:أنا نموذج ذكاء|كنموذج لغوي|كمساعد ذكاء|إليك الترجمة|الترجمة بالعامية"
+    r"|here is the translation|as an ai language model|as an ai assistant)",
+    re.IGNORECASE,
+)
 _FRANCO_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*")
 _EMPHATIC_UPPER = frozenset("SDTZH")
 
@@ -226,11 +231,32 @@ def smart_lowercase_franco(text):
     return _FRANCO_WORD_TOKEN_RE.sub(_convert_token, text)
 
 
-def normalize_franco_source(text):
-    """Normalize Franco source: unify Arabic digits/punct/apostrophes, strip stray Arabic marks, smart-lowercase."""
+def normalize_franco_source(text, apply_smart_lowercase=True):
+    """Normalize Franco source: unify Arabic digits/punct/apostrophes, strip stray Arabic marks, optional smart case."""
     text = _TASHKEEL_TATWEEL_RE.sub("", text.translate(_FRANCO_NORM_TABLE))
-    text = smart_lowercase_franco(text)
+    if apply_smart_lowercase:
+        text = smart_lowercase_franco(text)
     return " ".join(text.split())
+
+
+def compute_length_ratio_bounds(ratios, low_pct=0.5, high_pct=99.5):
+    """Compute (min_ratio, max_ratio) percentile bounds strictly from training ratios (linear interpolation)."""
+    vals = sorted(float(r) for r in ratios if r > 0.0)
+    if not vals:
+        raise ValueError("Need non-empty positive training ratios to compute percentile bounds")
+    if not (0.0 <= low_pct < high_pct <= 100.0):
+        raise ValueError("Require 0 <= low_pct < high_pct <= 100")
+
+    def _pct(p):
+        if len(vals) == 1:
+            return vals[0]
+        pos = (p / 100.0) * (len(vals) - 1)
+        lo = int(pos)
+        hi = min(lo + 1, len(vals) - 1)
+        frac = pos - lo
+        return vals[lo] + frac * (vals[hi] - vals[lo])
+
+    return round(_pct(low_pct), 4), round(_pct(high_pct), 4)
 
 
 def is_valid_length_ratio(source, target, min_ratio=0.55, max_ratio=1.30):
@@ -272,6 +298,24 @@ def _has_phone_number(text):
     if not text or "+" not in text:
         return False
     return _PHONE_NUMBER.search(text) is not None
+
+
+def _has_markdown_code_fence(text):
+    return bool(text and "```" in text)
+
+
+def _has_llm_boilerplate(text):
+    if not text:
+        return False
+    if (
+        "ذكاء" not in text
+        and "الترجمة" not in text
+        and "لغوي" not in text
+        and "translation" not in text.lower()
+        and "as an ai" not in text.lower()
+    ):
+        return False
+    return _LLM_BOILERPLATE_RE.search(text) is not None
 
 
 def _cleanup_after_token_strip(text):
@@ -504,7 +548,8 @@ def _number_mismatch_reasons(source, target):
     return reasons
 
 
-def clean_dataset_pair(franco, egyptian, stats=None):
+def clean_dataset_pair(franco, egyptian, stats=None, apply_smart_lowercase=True,
+                       min_ratio=0.55, max_ratio=1.30):
     """Clean an already normalized aligned pair and classify its dataset-specific noise."""
     source, source_emoji = _remove_emoji(franco)
     target, target_emoji = _remove_emoji(egyptian)
@@ -536,6 +581,10 @@ def clean_dataset_pair(franco, egyptian, stats=None):
         rejection.append("html_markup")
     if _has_phone_number(source) or _has_phone_number(target):
         rejection.append("phone_number")
+    if _has_markdown_code_fence(source) or _has_markdown_code_fence(target):
+        rejection.append("markdown_code_fence")
+    if _has_llm_boilerplate(source) or _has_llm_boilerplate(target):
+        rejection.append("llm_boilerplate_refusal")
 
     # Paired removal of standalone Arabic words in Franco & standalone Latin words in Arabic (only on clean non-URL/HTML rows).
     ar_words_removed = 0
@@ -559,8 +608,8 @@ def clean_dataset_pair(franco, egyptian, stats=None):
     if _LATIN_LETTER.search(target):
         rejection.append("latin_letters_in_egyptian")
 
-    # Normalize Franco digits (٠–٩ -> 0–9), punctuation (،/؟/؛/٪), apostrophes (’/′ -> '), stray marks, and smart case.
-    source = normalize_franco_source(source)
+    # Normalize Franco digits (٠–٩ -> 0–9), punctuation (،/؟/؛/٪), apostrophes (’/′ -> '), stray marks, and optional smart case.
+    source = normalize_franco_source(source, apply_smart_lowercase=apply_smart_lowercase)
     if not source or not target:
         rejection.append("blank_after_cleaning")
 
@@ -576,7 +625,7 @@ def clean_dataset_pair(franco, egyptian, stats=None):
         if has_extra_arabic_sentences(source, target):
             rejection.append("extra_arabic_sentences")
         rejection.extend(_number_mismatch_reasons(source, target))
-        if not is_valid_length_ratio(source, target):
+        if not is_valid_length_ratio(source, target, min_ratio=min_ratio, max_ratio=max_ratio):
             cases.append("length_ratio_outside_bounds")
 
     return source, normalize_arabic_target(target), cases + rejection, rejection

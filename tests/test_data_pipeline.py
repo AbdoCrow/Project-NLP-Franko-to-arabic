@@ -20,7 +20,10 @@ from src.examples import (
     write_record_examples,
 )
 from src.preprocessing import (
+    _ANY_NUMBER,
+    _STANDALONE_NUMBER,
     clean_dataset_pair,
+    compute_length_ratio_bounds,
     has_extra_arabic_sentences,
     is_valid_length_ratio,
     normalize_arabic_orthography,
@@ -271,6 +274,39 @@ class NormalizationTests(unittest.TestCase):
         self.assertFalse(has_extra_arabic_sentences(clean_fr, clean_eg))
         _, _, _, clean_rej = clean_dataset_pair(clean_fr, clean_eg)
         self.assertFalse(clean_rej)
+
+    def test_markdown_boilerplate_percentile_bounds_and_sentence_comma_after_digit(self):
+        # Markdown code fences and LLM boilerplate are rejected cleanly.
+        _, _, _, rej_md = clean_dataset_pair("bernameg ```python x = 1```", "برنامج ```python x = 1```")
+        self.assertIn("markdown_code_fence", rej_md)
+        _, _, _, rej_llm = clean_dataset_pair(
+            "ana kmodel l3'awy zky", "الترجمة بالعامية المصرية: أنا كنموذج لغوي ذكي"
+        )
+        self.assertIn("llm_boilerplate_refusal", rej_llm)
+
+        # Percentile bounds helper matches linear-interpolation 0.5th and 99.5th percentiles.
+        ratios = [0.50 + i * 0.005 for i in range(201)]  # 0.500 .. 1.500
+        lo, hi = compute_length_ratio_bounds(ratios, low_pct=0.5, high_pct=99.5)
+        self.assertAlmostEqual(lo, 0.505, places=4)
+        self.assertAlmostEqual(hi, 1.495, places=4)
+
+        # Sentence commas after digits (e.g., '2020, 3amalna' or '1, 2, 3') are NEVER mistaken for thousands separators.
+        self.assertEqual(_STANDALONE_NUMBER.findall("fe 2020, 3amalna 1, 2, 3 w 1,250,000"), ["2020", "1", "2", "3", "1,250,000"])
+        self.assertEqual(_ANY_NUMBER.findall("في ٢٠٢٠، عملنا ١، ٢، ٣ و ١،٢٥٠،٠٠٠"), ["٢٠٢٠", "١", "٢", "٣", "١،٢٥٠،٠٠٠"])
+        src, tgt, _, rej = clean_dataset_pair(
+            "fe 2020, 3ando 25, w akhooh 30 w 1,250,000 w 3.75",
+            "في 2020, عنده 25, وأخوه 30 و 1,250,000 و 3.75",
+        )
+        self.assertFalse(rej)
+        self.assertEqual(tgt, "في ٢٠٢٠، عنده ٢٥، وأخوه ٣٠ و ١،٢٥٠،٠٠٠ و ٣.٧٥")
+
+        # Raw-case Franco preservation keeps exact 1-to-1 length with smart_lowercase_franco.
+        raw_fr = "Portsaid w El-Sisi w Zamalek 100%؟"
+        cased = normalize_franco_source(raw_fr, apply_smart_lowercase=False)
+        lowered = smart_lowercase_franco(cased)
+        self.assertEqual(cased, "Portsaid w El-Sisi w Zamalek 100%?")
+        self.assertEqual(lowered, "portsaid w el-sisi w zamalek 100%?")
+        self.assertEqual(len(cased), len(lowered))
 
 
 class AlignmentAndDedupTests(unittest.TestCase):

@@ -677,6 +677,57 @@ class DataAndSplitPipelineTests(unittest.TestCase):
             self.assertEqual(report["verification"]["overlaps"]["train_vs_test_franco_texts"], 0)
             self.assertEqual(report["verification"]["overlaps"]["val_vs_test_franco_texts"], 0)
 
+    def test_prepare_v5_splits_doc_id_disjoint_packing_dedup_and_newline_dev(self):
+        from src.splits_v5 import prepare_v5_splits
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "mini_v5.csv"
+            split_path = root / "split.json"
+            rows = []
+            assignments = {}
+            for idx in range(1, 81):
+                # Multi-line dialogue with empty line so packing creates inline " - " and dev_docs preserves \n\n!
+                fr = f"- Alo ya Ahmed ra2am {idx}, 3amel eh?\n\n- Ahlan ya Kareem ra2am {idx}, el7amdellah 100%!"
+                eg = f"- ألو يا أحمد رقم {idx}، عامل إيه؟\n\n- أهلاً يا كريم رقم {idx}، الحمد لله 100%!"
+                rows.append((str(idx), fr, eg))
+                assignments[str(idx)] = "dev" if idx <= 20 else "train"
+            # Add duplicate doc of ID 1 + misaligned fallback doc + extreme ratio doc
+            rows.append(("81", rows[0][1].lower(), rows[0][2]))
+            assignments["81"] = "train"
+            rows.append(("82", "line1\nline2\nline3", "سطر١\nسطر٢"))
+            assignments["82"] = "train"
+            self._write_csv(csv_path, rows)
+            split_path.write_text(json.dumps({"assignments": assignments}), encoding="utf-8")
+
+            out_dir = root / "splits_v5"
+            report = prepare_v5_splits(
+                dataset_path=csv_path,
+                split_json_path=split_path,
+                output_dir=out_dir,
+                dev_doc_count=5,
+                val_target_segments=5,
+                pack_max_chars=260,
+                num_shuffle_buckets=4,
+                workers=1,
+            )
+            self.assertEqual(report["stats"]["duplicate_docs_dropped"], 1)
+            self.assertEqual(report["stats"]["fallback_docs_dropped"], 1)
+            self.assertEqual(report["doc_counts"]["dev_docs"], 5)
+            self.assertGreaterEqual(report["segment_counts"]["val"], 5)
+            self.assertGreater(report["segment_counts"]["train"], 40)
+            self.assertGreater(report["segment_counts"]["train_inline_dash_count"], 40)
+            for k, v in report["verification"]["overlaps"].items():
+                self.assertEqual(v, 0, f"Overlap detected in {k}: {v}")
+
+            # Verify whole dev docs preserve exact \n\n blank line and Q6 %->٪, digits->٠-٩
+            dev_docs = [json.loads(line) for line in (out_dir / "dev_docs.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(dev_docs), 5)
+            self.assertIn("\n\n", dev_docs[0]["Franco"])
+            self.assertIn("\n\n", dev_docs[0]["Egyptian"])
+            self.assertIn("١٠٠٪!", dev_docs[0]["Egyptian"])
+            self.assertIn(" - ", dev_docs[0]["Franco_single_line"])
+
 
 class EvaluationSliceTests(unittest.TestCase):
     def test_evaluate_predictions_reports_raw_and_ortho_metrics(self):

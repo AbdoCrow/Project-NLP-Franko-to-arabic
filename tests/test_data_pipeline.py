@@ -21,10 +21,14 @@ from src.examples import (
 )
 from src.preprocessing import (
     clean_dataset_pair,
+    has_extra_arabic_sentences,
     is_valid_length_ratio,
     normalize_arabic_orthography,
+    normalize_arabic_target,
     normalize_franco_source,
     normalize_text,
+    remove_matched_arabic_from_franco,
+    remove_matched_latin_from_egyptian,
     smart_lowercase_franco,
 )
 from src.spans import SPAN_CHAR
@@ -186,6 +190,87 @@ class NormalizationTests(unittest.TestCase):
             normalize_arabic_orthography(raw, normalize_teh_marbuta=True),
             "احمد وابراهيم وادم علي ال مدرسه دائما",
         )
+
+    def test_q5_q6_q7_q3_q8_target_normalization(self):
+        # Q5/Q6: Arabic-Indic digits, comma-separated numbers -> ،, decimal dot kept, %->٪, ?->؟, ,->،, ;->؛.
+        # Q7: " and ' quotes unchanged. Q3/Q8: tashkeel, tatweel, Alef/Ya/Ta Marbuta preserved.
+        src, tgt, cases, rej = clean_dataset_pair(
+            'el-meeting fe 2026: 1,250,000 w 3.75 w 50%? ah, "tab"; \'ya\' mohammed!',
+            'الميتينج في 2026: 1,250,000 و 3.75 و 50%? اه, "طب"; \'يا\' مُحَمَّد مـــرحبـــا إيه آه ى ة ه!',
+        )
+        self.assertFalse(rej)
+        self.assertEqual(
+            tgt,
+            'الميتينج في ٢٠٢٦: ١،٢٥٠،٠٠٠ و ٣.٧٥ و ٥٠٪؟ اه، "طب"؛ \'يا\' مُحَمَّد مـــرحبـــا إيه آه ى ة ه!',
+        )
+        self.assertIn("ascii_punct_normalized_in_egyptian", cases)
+        # Q1: Transliterated English (meeting -> ميتينج) stays intact.
+        self.assertIn("el-meeting", src)
+        self.assertIn("الميتينج", tgt)
+        # Newline-preserving target normalization collapses double spaces without removing \n or empty lines.
+        self.assertEqual(
+            normalize_arabic_target("  سعره  1,500  (50%)?  \n\n  3.75  جنيه; تمام,  ", preserve_newlines=True),
+            "سعره ١،٥٠٠ (٥٠٪)؟\n\n٣.٧٥ جنيه؛ تمام،",
+        )
+
+    def test_paired_script_removal_rescues_matched_and_rejects_unmatched_or_glued(self):
+        # Standalone Arabic word in Franco matching Arabic target is stripped from both sides.
+        stats = {}
+        src, tgt, cases, rej = clean_dataset_pair(
+            "el talaab دول byeshtaghalo fe اكتوبر 3ala el-mashroo3",
+            "الطلاب دول بيشتغلوا في أكتوبر على المشروع",
+            stats=stats,
+        )
+        self.assertFalse(rej)
+        self.assertEqual(src, "el talaab byeshtaghalo fe 3ala el-mashroo3")
+        self.assertEqual(tgt, "الطلاب بيشتغلوا في على المشروع")
+        self.assertIn("arabic_words_stripped_from_franco", cases)
+        self.assertEqual(stats["arabic_words_removed"], 2)
+
+        # Glued hybrid (felدرس / khلال) and whole-Arabic Franco remain rejected.
+        for bad_fr, bad_eg in [
+            ("felدرس dah mohem", "في الدرس ده مهم"),
+            ("khلال el-shahr dah", "خلال الشهر ده"),
+            ("ده كلام عربي كامل في العمود الغلط", "ده كلام عربي كامل في العمود الغلط"),
+        ]:
+            _, _, _, bad_rej = clean_dataset_pair(bad_fr, bad_eg)
+            self.assertIn("arabic_letters_in_franco", bad_rej)
+
+        # Matched Latin tokens in Arabic (incl. parenthesized, الـ, and glued و) are stripped from both sides.
+        lat_stats = {}
+        src2, tgt2, cases2, rej2 = clean_dataset_pair(
+            "hagmat el7erman (DoS) w el Markdown w Google fe el-madrasa EPISD",
+            "هجمات الحرمان (DoS) والـ Markdown وGoogle في المدرسة EPISD",
+            stats=lat_stats,
+        )
+        self.assertFalse(rej2)
+        self.assertEqual(src2, "hagmat el7erman w fe el-madrasa")
+        self.assertEqual(tgt2, "هجمات الحرمان و في المدرسة")
+        self.assertIn("latin_words_stripped_from_egyptian", cases2)
+        self.assertEqual(lat_stats["latin_words_removed"], 4)
+
+        # Unmatched Latin in Arabic (el link -> افتح URL) remains rejected.
+        _, _, _, rej_unmatched = clean_dataset_pair("el link dah shagal", "افتح URL ده شغال")
+        self.assertIn("latin_letters_in_egyptian", rej_unmatched)
+
+    def test_extra_arabic_sentences_filter_catches_truncation_without_false_positives(self):
+        # Truncated Franco paired with extra Arabic sentences is rejected.
+        trunc_fr = "el-gawdal howa taree2a le3ard el-bayanat fe shakl gawadeel."
+        extra_eg = (
+            "الجدول هو طريقة لعرض البيانات في شكل جداول. "
+            "هو أداة مهمة في صندوق أدوات المحلل لعرض البيانات. "
+            "اتفرج على توثيقنا عشان تشوف كل أنواع التصورات اللي عندنا."
+        )
+        self.assertTrue(has_extra_arabic_sentences(trunc_fr, extra_eg))
+        _, _, _, rej = clean_dataset_pair(trunc_fr, extra_eg)
+        self.assertIn("extra_arabic_sentences", rej)
+
+        # Transliterated initials (J. D. Beasley -> جيه. دي. بيزلي) must NOT false-trigger.
+        clean_fr = "dy el-mazhria elly smaha 3alam el-klassikyat J. D. Beasley el-rasam ban."
+        clean_eg = "دي المزهرية اللي سماها عالم الكلاسيكيات جيه. دي. بيزلي الرسام بان."
+        self.assertFalse(has_extra_arabic_sentences(clean_fr, clean_eg))
+        _, _, _, clean_rej = clean_dataset_pair(clean_fr, clean_eg)
+        self.assertFalse(clean_rej)
 
 
 class AlignmentAndDedupTests(unittest.TestCase):

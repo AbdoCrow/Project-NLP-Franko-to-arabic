@@ -727,6 +727,58 @@ class DataAndSplitPipelineTests(unittest.TestCase):
             self.assertIn("\n\n", dev_docs[0]["Egyptian"])
             self.assertIn("١٠٠٪!", dev_docs[0]["Egyptian"])
             self.assertIn(" - ", dev_docs[0]["Franco_single_line"])
+            # Confusing test.jsonl duplicate alias must not exist in splits_v5.
+            self.assertFalse((out_dir / "test.jsonl").exists())
+            self.assertIn("val_docs_with_rejections", report["doc_counts"])
+            self.assertIn("dev_docs_with_rejections", report["doc_counts"])
+            self.assertIsNotNone(report["length_comparison_chars"]["dev_docs"])
+
+    def test_prepare_v5_splits_unbiased_val_and_dev_drops_rejected_segments(self):
+        from src.splits_v5 import prepare_v5_splits
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "mini_v5_rej.csv"
+            split_path = root / "split.json"
+            rows = []
+            assignments = {}
+            for idx in range(1, 81):
+                if idx % 2 == 0:
+                    # Include a rejected segment (URL) on line 2; clean lines 1 & 3 must be kept on both sides!
+                    fr = f"Alo ya Ahmed ra2am {idx}, 3amel eh?\nhttps://example.com/item/{idx}\nAna tamam ya Kareem ra2am {idx}!"
+                    eg = f"ألو يا أحمد رقم {idx}، عامل إيه؟\nhttps://example.com/item/{idx}\nأنا تمام يا كريم رقم {idx}!"
+                else:
+                    fr = f"Alo ya Ahmed ra2am {idx}, 3amel eh?\nAna tamam ya Kareem ra2am {idx}!"
+                    eg = f"ألو يا أحمد رقم {idx}، عامل إيه؟\nأنا تمام يا كريم رقم {idx}!"
+                rows.append((str(idx), fr, eg))
+                assignments[str(idx)] = "dev" if idx <= 30 else "train"
+            self._write_csv(csv_path, rows)
+            split_path.write_text(json.dumps({"assignments": assignments}), encoding="utf-8")
+
+            out_dir = root / "splits_v5_rej"
+            report = prepare_v5_splits(
+                dataset_path=csv_path,
+                split_json_path=split_path,
+                output_dir=out_dir,
+                dev_doc_count=10,
+                val_target_segments=10,
+                pack_max_chars=260,
+                num_shuffle_buckets=4,
+                workers=1,
+                test_csv_path=None,
+            )
+            # Both dev_docs and val_docs must be drawn uniformly (containing both clean and rejected-segment docs).
+            self.assertGreater(report["doc_counts"]["dev_docs_with_rejections"], 0)
+            self.assertLess(report["doc_counts"]["dev_docs_with_rejections"], report["doc_counts"]["dev_docs"])
+            self.assertGreater(report["doc_counts"]["val_docs_with_rejections"], 0)
+            self.assertLess(report["doc_counts"]["val_docs_with_rejections"], report["doc_counts"]["val_docs"])
+
+            dev_docs = [json.loads(line) for line in (out_dir / "dev_docs.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(dev_docs), 10)
+            for doc in dev_docs:
+                self.assertNotIn("https://example.com", doc["Franco"])
+                self.assertNotIn("https://example.com", doc["Egyptian"])
+                self.assertEqual(len(doc["Franco"].split("\n")), len(doc["Egyptian"].split("\n")))
 
 
 class EvaluationSliceTests(unittest.TestCase):

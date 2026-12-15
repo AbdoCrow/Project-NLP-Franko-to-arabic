@@ -30,6 +30,52 @@ from src.preprocessing import (
 )
 
 
+def _length_distribution(lengths):
+    """Return summary percentiles and mean for a list of character lengths."""
+    if not lengths:
+        return None
+    vals = sorted(int(x) for x in lengths)
+    n = len(vals)
+
+    def _pct(p):
+        if n == 1:
+            return vals[0]
+        pos = (p / 100.0) * (n - 1)
+        lo = int(pos)
+        hi = min(lo + 1, n - 1)
+        return round(vals[lo] + (pos - lo) * (vals[hi] - vals[lo]), 1)
+
+    return {
+        "count": n,
+        "min": vals[0],
+        "p25": _pct(25),
+        "median": _pct(50),
+        "p75": _pct(75),
+        "p90": _pct(90),
+        "max": vals[-1],
+        "mean": round(sum(vals) / n, 1),
+    }
+
+
+def _clean_whole_doc_lines(fr_lines, eg_lines, had_any_rejection):
+    """Preserve exact blank lines when no segments were dropped; otherwise tidy orphaned blank runs."""
+    if not had_any_rejection:
+        return fr_lines, eg_lines
+    cleaned_fr, cleaned_eg = [], []
+    for fl, el in zip(fr_lines, eg_lines):
+        if not fl and not el:
+            if cleaned_fr and cleaned_fr[-1] != "":
+                cleaned_fr.append("")
+                cleaned_eg.append("")
+        else:
+            cleaned_fr.append(fl)
+            cleaned_eg.append(el)
+    while cleaned_fr and cleaned_fr[-1] == "":
+        cleaned_fr.pop()
+        cleaned_eg.pop()
+    return cleaned_fr, cleaned_eg
+
+
 def _doc_sort_key(doc_id, seed=42):
     return hashlib.sha256(f"{seed}\0doc\0{doc_id}".encode("utf-8")).digest()
 
@@ -157,22 +203,25 @@ def _process_doc_batch(args):
         stats["packed_segments"] += len(packed)
 
         whole_doc = None
-        if not had_any_rejection and any(whole_doc_fr_lines):
-            # Trim outer blank lines only if empty, keep all internal blank lines verbatim
-            fr_doc = "\n".join(whole_doc_fr_lines)
-            eg_doc = "\n".join(whole_doc_eg_lines)
+        if any(whole_doc_fr_lines):
+            wd_fr_lines, wd_eg_lines = _clean_whole_doc_lines(
+                whole_doc_fr_lines, whole_doc_eg_lines, had_any_rejection
+            )
+            fr_doc = "\n".join(wd_fr_lines)
+            eg_doc = "\n".join(wd_eg_lines)
             if fr_doc.strip() and eg_doc.strip():
                 whole_doc = {
                     "ID": rid,
                     "Franco": fr_doc,
                     "Egyptian": eg_doc,
-                    "Franco_single_line": " ".join(l for l in whole_doc_fr_lines if l),
-                    "Egyptian_single_line": " ".join(l for l in whole_doc_eg_lines if l),
-                    "num_lines": len(whole_doc_fr_lines),
+                    "Franco_single_line": " ".join(l for l in wd_fr_lines if l),
+                    "Egyptian_single_line": " ".join(l for l in wd_eg_lines if l),
+                    "num_lines": len(wd_fr_lines),
                     "has_newlines": "\n" in fr_doc,
+                    "had_rejection": had_any_rejection,
                 }
 
-        results.append((rid, orig_fold, packed, whole_doc))
+        results.append((rid, orig_fold, packed, whole_doc, had_any_rejection))
 
     return results, stats
 
@@ -190,6 +239,7 @@ def prepare_v5_splits(
     num_shuffle_buckets=32,
     seed=42,
     workers=None,
+    test_csv_path="test.csv",
 ):
     """Build strictly disjoint document-ID v5 splits with dedup, packing, and train-only percentile bounds."""
     t0 = time.perf_counter()
@@ -242,8 +292,8 @@ def prepare_v5_splits(
     stats["blank_docs_dropped"] = blank_docs
     stats["duplicate_docs_dropped"] = dup_docs
 
-    dev_pool_docs = []  # (rank, whole_doc, packed)
-    val_pool_docs = []  # (rank, rid, packed)
+    dev_pool_docs = []  # (rank, rid, packed, whole_doc, had_rejection)
+    val_pool_docs = []  # (rank, rid, packed, had_rejection)
     train_ratios_gt25 = []
     train_ratios_le25 = []
 
@@ -302,11 +352,11 @@ def prepare_v5_splits(
                     done_b = 0
                     for batch_res, b_stats in ex.map(_process_doc_batch, _doc_batch_iter(2000), chunksize=1):
                         stats.update(b_stats)
-                        for rid, tag, packed, whole_doc in batch_res:
+                        for rid, tag, packed, whole_doc, had_rej in batch_res:
                             if tag == "dev_cand":
-                                dev_pool_docs.append((val_candidate_rank[rid], rid, packed, whole_doc))
+                                dev_pool_docs.append((val_candidate_rank[rid], rid, packed, whole_doc, had_rej))
                             elif tag == "val_cand":
-                                val_pool_docs.append((val_candidate_rank[rid], rid, packed))
+                                val_pool_docs.append((val_candidate_rank[rid], rid, packed, had_rej))
                             else:
                                 _write_train_doc(rid, packed)
                         done_b += 1
@@ -316,38 +366,53 @@ def prepare_v5_splits(
                 for batch_args in _doc_batch_iter(2000):
                     batch_res, b_stats = _process_doc_batch(batch_args)
                     stats.update(b_stats)
-                    for rid, tag, packed, whole_doc in batch_res:
+                    for rid, tag, packed, whole_doc, had_rej in batch_res:
                         if tag == "dev_cand":
-                            dev_pool_docs.append((val_candidate_rank[rid], rid, packed, whole_doc))
+                            dev_pool_docs.append((val_candidate_rank[rid], rid, packed, whole_doc, had_rej))
                         elif tag == "val_cand":
-                            val_pool_docs.append((val_candidate_rank[rid], rid, packed))
+                            val_pool_docs.append((val_candidate_rank[rid], rid, packed, had_rej))
                         else:
                             _write_train_doc(rid, packed)
 
             # Finalize strictly disjoint doc sets:
-            # 1) Dev docs = first `dev_doc_count` completely clean whole docs from dev_pool_docs.
+            # 1) Dev docs = first `dev_doc_count` valid whole docs from dev_pool_docs (allowing docs
+            #    that had rejected segments dropped cleanly from both sides).
             dev_pool_docs.sort(key=lambda x: x[0])
             chosen_dev_docs = []
             chosen_dev_segs = []
             dev_doc_ids = set()
-            leftover_for_val = []
+            dev_docs_with_rejections = 0
+            last_dev_rank = -1
+            post_dev_for_val = []
 
-            for rank, rid, packed, whole_doc in dev_pool_docs:
-                if len(chosen_dev_docs) < dev_doc_count and whole_doc is not None:
-                    chosen_dev_docs.append(whole_doc)
-                    dev_doc_ids.add(rid)
-                    for part_idx, (fr, eg) in enumerate(packed, 1):
-                        chosen_dev_segs.append({"ID": rid, "part": part_idx, "Franco": fr, "Egyptian": eg})
+            for rank, rid, packed, whole_doc, had_rej in dev_pool_docs:
+                if len(chosen_dev_docs) < dev_doc_count:
+                    if whole_doc is not None:
+                        chosen_dev_docs.append(whole_doc)
+                        dev_doc_ids.add(rid)
+                        if had_rej:
+                            dev_docs_with_rejections += 1
+                        last_dev_rank = rank
+                        for part_idx, (fr, eg) in enumerate(packed, 1):
+                            chosen_dev_segs.append({"ID": rid, "part": part_idx, "Franco": fr, "Egyptian": eg})
+                    else:
+                        # Skipped prior to finishing dev selection: send to train so val stays unbiased.
+                        _write_train_doc(rid, packed)
                 else:
-                    leftover_for_val.append((rank, rid, packed))
+                    # Strictly ranked after dev selection (rank > last_dev_rank): unbiased for val.
+                    post_dev_for_val.append((rank, rid, packed, had_rej))
 
-            # 2) Val docs = fill until `val_target_segments` segments reached; remaining docs go to ~99% train!
-            val_candidates_all = sorted(leftover_for_val + val_pool_docs, key=lambda x: x[0])
+            # 2) Val docs = sample uniformly from dev-fold docs ranked strictly after dev selection,
+            #    whether or not they had rejections; remaining docs go to ~99% train!
+            val_candidates_all = sorted(post_dev_for_val + val_pool_docs, key=lambda x: x[0])
             chosen_val_segs = []
             val_doc_ids = set()
-            for rank, rid, packed in val_candidates_all:
+            val_docs_with_rejections = 0
+            for rank, rid, packed, had_rej in val_candidates_all:
                 if len(chosen_val_segs) < val_target_segments:
                     val_doc_ids.add(rid)
+                    if had_rej:
+                        val_docs_with_rejections += 1
                     for part_idx, (fr, eg) in enumerate(packed, 1):
                         chosen_val_segs.append({"ID": rid, "part": part_idx, "Franco": fr, "Egyptian": eg})
                 else:
@@ -371,10 +436,12 @@ def prepare_v5_splits(
         del train_ratios_gt25, train_ratios_le25
         gc.collect()
 
-        # Write dev_docs.jsonl, dev_segments.jsonl, test.jsonl (alias for dev_segments), and val.jsonl.
+        # Write dev_docs.jsonl, dev_segments.jsonl, and val.jsonl (no confusing test.jsonl alias).
         dev_docs_path = output_dir / "dev_docs.jsonl"
         dev_segs_path = output_dir / "dev_segments.jsonl"
-        test_alias_path = output_dir / "test.jsonl"
+        stale_test_alias = output_dir / "test.jsonl"
+        if stale_test_alias.exists():
+            stale_test_alias.unlink()
         val_path = output_dir / "val.jsonl"
         train_path = output_dir / "train.jsonl"
 
@@ -386,14 +453,12 @@ def prepare_v5_splits(
                 f.write(json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n")
 
         dev_seg_digests = set()
-        with dev_segs_path.open("w", encoding="utf-8", newline="\n") as f_dev, test_alias_path.open("w", encoding="utf-8", newline="\n") as f_tst:
+        with dev_segs_path.open("w", encoding="utf-8", newline="\n") as f_dev:
             for rec in chosen_dev_segs:
                 d = _text_digest(rec["Franco"])
                 heldout_digests.add(d)
                 dev_seg_digests.add(d)
-                line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
-                f_dev.write(line)
-                f_tst.write(line)
+                f_dev.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
 
         # Ensure val has zero text overlap with dev_segments too
         val_kept = []
@@ -450,6 +515,16 @@ def prepare_v5_splits(
     from src.train import verify_splits_disjoint
     disjoint = verify_splits_disjoint(train_path, val_path, dev_segs_path)
 
+    # Optional format-only length distribution comparison against test.csv (never reads content into splits)
+    dev_doc_length_stats = _length_distribution([len(d["Franco"]) for d in chosen_dev_docs])
+    test_csv_length_stats = None
+    if test_csv_path is not None and Path(test_csv_path).exists():
+        test_lengths = []
+        with Path(test_csv_path).open("r", encoding="utf-8-sig", newline="") as tf:
+            for row in csv.DictReader(tf):
+                test_lengths.append(len(row.get("Franco", "") or ""))
+        test_csv_length_stats = _length_distribution(test_lengths)
+
     report = {
         "seed": seed,
         "pack_max_chars": pack_max_chars,
@@ -465,8 +540,16 @@ def prepare_v5_splits(
         "doc_counts": {
             "train_docs": len(train_doc_ids),
             "val_docs": len(val_doc_ids),
+            "val_docs_with_rejections": val_docs_with_rejections,
+            "val_docs_with_rejections_pct": round(100.0 * val_docs_with_rejections / max(1, len(val_doc_ids)), 2),
             "dev_docs": len(dev_doc_ids),
+            "dev_docs_with_rejections": dev_docs_with_rejections,
+            "dev_docs_with_rejections_pct": round(100.0 * dev_docs_with_rejections / max(1, len(dev_doc_ids)), 2),
             "train_doc_pct": round(100.0 * len(train_doc_ids) / max(1, len(train_doc_ids) + len(val_doc_ids) + len(dev_doc_ids)), 2),
+        },
+        "length_comparison_chars": {
+            "dev_docs": dev_doc_length_stats,
+            "test_csv": test_csv_length_stats,
         },
         "segment_counts": {
             "train": train_final_count,
@@ -494,6 +577,7 @@ def main():
     parser.add_argument("--pack-max-chars", type=int, default=260)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--workers", type=int, default=None)
+    parser.add_argument("--test-csv", type=Path, default=Path("test.csv"))
     args = parser.parse_args()
     report = prepare_v5_splits(
         dataset_path=args.dataset,
@@ -504,9 +588,11 @@ def main():
         pack_max_chars=args.pack_max_chars,
         seed=args.seed,
         workers=args.workers,
+        test_csv_path=args.test_csv,
     )
     print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
     main()
+

@@ -219,16 +219,19 @@ class LuongAttention(nn.Module):
         """Project encoder states once per batch and transpose to [B, dec_dim, S]."""
         return self.W_enc(encoder_outputs).transpose(1, 2).contiguous()
 
+    def select_projected(self, projected, indices):
+        return projected.index_select(0, indices)
+
     def forward(self, dec_hidden, encoder_outputs, enc_keys_T, src_pad_mask):
         scores = torch.bmm(dec_hidden.unsqueeze(1), enc_keys_T).squeeze(1) * self.scale
         scores = scores.masked_fill(src_pad_mask, float("-inf"))
-        weights = torch.softmax(scores, dim=-1)
+        weights = torch.softmax(scores.float(), dim=-1).to(encoder_outputs.dtype)
         context = torch.bmm(weights.unsqueeze(1), encoder_outputs).squeeze(1)
         return context, weights
 
 
 class MultiHeadLuongAttention(nn.Module):
-    """Multi-head scaled dot-product Luong attention returning a single batch-first key tensor."""
+    """Multi-head scaled dot-product Luong attention with precomputed batch-first keys and values."""
 
     def __init__(self, enc_dim, dec_dim, num_heads=4):
         super().__init__()
@@ -245,18 +248,24 @@ class MultiHeadLuongAttention(nn.Module):
         self.scale = self.head_dim ** -0.5
 
     def project_encoder(self, encoder_outputs):
-        """Return precomputed keys shaped [B, H, head_dim, S] (batch dim 0 for beam index_select)."""
+        """Precompute contiguous keys [B, H, head_dim, S] and values [B, H, S, E/H] once per batch."""
         bsz, seq_len, _ = encoder_outputs.shape
         keys = self.W_enc(encoder_outputs).view(bsz, seq_len, self.num_heads, self.head_dim)
-        return keys.permute(0, 2, 3, 1).contiguous()
+        keys_T = keys.permute(0, 2, 3, 1).contiguous()
+        vals = encoder_outputs.view(bsz, seq_len, self.num_heads, self.enc_head_dim).transpose(1, 2).contiguous()
+        return (keys_T, vals)
+
+    def select_projected(self, projected, indices):
+        keys_T, vals = projected
+        return (keys_T.index_select(0, indices), vals.index_select(0, indices))
 
     def forward(self, dec_hidden, encoder_outputs, enc_keys_T, src_pad_mask):
-        bsz, seq_len, _ = encoder_outputs.shape
+        keys_T, vals = enc_keys_T
+        bsz = dec_hidden.size(0)
         q = self.W_q(dec_hidden).view(bsz, self.num_heads, 1, self.head_dim)
-        scores = torch.matmul(q, enc_keys_T).squeeze(2) * self.scale  # [B, H, S]
+        scores = torch.matmul(q, keys_T).squeeze(2) * self.scale  # [B, H, S]
         scores = scores.masked_fill(src_pad_mask.unsqueeze(1), float("-inf"))
-        weights = torch.softmax(scores, dim=-1)  # [B, H, S]
-        vals = encoder_outputs.view(bsz, seq_len, self.num_heads, self.enc_head_dim).transpose(1, 2)  # [B, H, S, E/H]
+        weights = torch.softmax(scores.float(), dim=-1).to(vals.dtype)  # [B, H, S]
         ctx = torch.matmul(weights.unsqueeze(2), vals).squeeze(2).reshape(bsz, self.enc_dim)
         return self.W_out(ctx), weights.mean(dim=1)
 
@@ -324,11 +333,11 @@ class Decoder(nn.Module):
         next_state = []
         for layer, cell in enumerate(self.cells):
             layer_state = cell(x, state[layer])
+            # Keep the recurrent hidden state bounded/pure across timesteps; apply residual+LayerNorm vertically only.
+            next_state.append(layer_state)
             h_out = layer_state[0] if self.cell_type == "lstm" else layer_state
             if self.residual_layers:
                 h_out = self.layer_norms[layer](h_out + x if layer > 0 else h_out)
-                layer_state = (h_out, layer_state[1]) if self.cell_type == "lstm" else h_out
-            next_state.append(layer_state)
             x = self.dropout(h_out) if layer < self.num_layers - 1 else h_out
 
         step_features = torch.cat([self.dropout(h_out), context], dim=-1)
@@ -505,7 +514,7 @@ class Seq2Seq(nn.Module):
             repeat_idx = live_t.repeat_interleave(beam_size)
             state = self._gather_state(state0, repeat_idx)
             enc_out = encoder_outputs.index_select(0, repeat_idx)
-            keys = enc_keys_T.index_select(0, repeat_idx)
+            keys = self.decoder.attention.select_projected(enc_keys_T, repeat_idx)
             pad_mask = src_pad_mask.index_select(0, repeat_idx)
             beam_scores = torch.tensor(live_scores, dtype=log_probs0.dtype, device=device)
             top_k = min(beam_size * 2, beam_size * vocab_size)
@@ -596,7 +605,7 @@ class Seq2Seq(nn.Module):
                     new_live_t = torch.tensor(new_live_indices, dtype=torch.long, device=device)
                     new_repeat = new_live_t.repeat_interleave(beam_size)
                     enc_out = encoder_outputs.index_select(0, new_repeat)
-                    keys = enc_keys_T.index_select(0, new_repeat)
+                    keys = self.decoder.attention.select_projected(enc_keys_T, new_repeat)
                     pad_mask = src_pad_mask.index_select(0, new_repeat)
                 beam_scores = torch.tensor(new_beam_scores, dtype=step_log_probs.dtype, device=device)
                 live_indices = new_live_indices

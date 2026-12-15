@@ -791,10 +791,12 @@ class TokenBudgetBatchSampler(Sampler):
 
 
 class ModelEMA:
-    """FP32 exponential moving average of model parameters for smoother convergence and lower CER."""
+    """FP32 exponential moving average of model parameters with warmup for smoother convergence and lower CER."""
 
-    def __init__(self, model, decay=0.999):
+    def __init__(self, model, decay=0.999, warmup=True):
         self.decay = float(decay)
+        self.warmup = bool(warmup)
+        self.num_updates = 0
         self.shadow = {
             k: v.detach().clone().float()
             for k, v in model.state_dict().items()
@@ -802,9 +804,17 @@ class ModelEMA:
         }
         self._backup = None
 
+    def effective_decay(self):
+        """Ramp decay from ~0.18 up to self.decay via min(decay, (1 + t) / (10 + t))."""
+        if not self.warmup:
+            return self.decay
+        t = self.num_updates
+        return min(self.decay, (1.0 + t) / (10.0 + t))
+
     @torch.no_grad()
     def update(self, model):
-        d = self.decay
+        self.num_updates += 1
+        d = self.effective_decay()
         for k, v in model.state_dict().items():
             if k in self.shadow:
                 self.shadow[k].mul_(d).add_(v.detach().float(), alpha=1.0 - d)
@@ -824,10 +834,17 @@ class ModelEMA:
             self._backup = None
 
     def state_dict(self):
-        return {"decay": self.decay, "shadow": self.shadow}
+        return {
+            "decay": self.decay,
+            "warmup": self.warmup,
+            "num_updates": self.num_updates,
+            "shadow": self.shadow,
+        }
 
     def load_state_dict(self, state):
         self.decay = float(state["decay"])
+        self.warmup = bool(state.get("warmup", True))
+        self.num_updates = int(state.get("num_updates", 0))
         self.shadow = {k: v.detach().clone().float() for k, v in state["shadow"].items()}
 
 
@@ -1084,7 +1101,7 @@ def fit(model, train_examples, val_examples, src_vocab, tgt_vocab, tokenizer_nam
         device, checkpoint_path, epochs=12, batch_size=128, lr=1e-3, seed=42,
         max_decode_steps=None, label_smoothing=0.05, src_word_vocab=None,
         src_ngram_vocab=None, use_char_meta=False, use_amp=False,
-        max_tokens_per_batch=None, ema_decay=0.0):
+        max_tokens_per_batch=None, ema_decay=0.0, no_repeat_ngram_size=0):
     """Train a Seq2Seq model (RNN/GRU/LSTM/Transformer) on train_examples, select best checkpoint on val_examples, and restore best weights."""
     if not train_examples or not val_examples or epochs < 1:
         raise ValueError("Need non-empty train/val examples and at least 1 epoch")
@@ -1124,6 +1141,7 @@ def fit(model, train_examples, val_examples, src_vocab, tgt_vocab, tokenizer_nam
         metrics, records = evaluate_generation(
             model, val_examples, tgt_vocab, tokenizer_name, device,
             batch_size=max(batch_size, 64), max_steps=max_decode_steps,
+            no_repeat_ngram_size=no_repeat_ngram_size,
         )
         peak_mb = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0.0
 
@@ -2190,10 +2208,14 @@ def fit_streaming(
                 )
             else:
                 shared_enc = encode_examples(
-                    shared_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+                    shared_raw, src_vocab, tgt_vocab, "char",
+                    src_word_vocab=src_word_vocab,
+                    src_ngram_vocab=src_ngram_vocab,
+                    use_char_meta=use_char_meta,
+                    apply_smart_lowercase=apply_smart_lowercase,
                 )
                 shared_metrics, shared_records = evaluate_generation(
-                    model, shared_enc, tgt_vocab, "char", device, batch_size=batch_size
+                    model, shared_enc, tgt_vocab, "char", device, batch_size=gen_batch_size
                 )
                 del shared_enc
             final_report["shared_2k_test"] = shared_metrics
@@ -2205,7 +2227,11 @@ def fit_streaming(
         if test_path and Path(test_path).exists() and not use_spans:
             full_test_metrics = evaluate_streaming_split(
                 model, test_path, src_vocab, tgt_vocab, "char", device,
-                src_word_vocab=src_word_vocab, batch_size=batch_size,
+                src_word_vocab=src_word_vocab,
+                src_ngram_vocab=src_ngram_vocab,
+                use_char_meta=use_char_meta,
+                apply_smart_lowercase=apply_smart_lowercase,
+                batch_size=gen_batch_size,
             )
             final_report["full_test"] = full_test_metrics
             _log_line(f"FINAL Full Test: {json.dumps(full_test_metrics)}", log_path)
@@ -2223,6 +2249,7 @@ def fit_streaming(
             use_char_meta=use_char_meta, use_spans=use_spans,
             extra_terms=passthrough_terms, beam_size=4, no_repeat_ngram_size=18,
             normalize_franco=normalize_franco,
+            apply_smart_lowercase=apply_smart_lowercase,
         )
         pdf_preds[sent] = out
         _log_line(f"  PDF: {sent} -> {out['text']} (hit_limit={out['hit_decode_limit']})", log_path)
@@ -2239,6 +2266,7 @@ def fit_streaming(
                 use_char_meta=use_char_meta, use_spans=use_spans,
                 extra_terms=passthrough_terms, beam_size=4, no_repeat_ngram_size=18,
                 normalize_franco=normalize_franco,
+                apply_smart_lowercase=apply_smart_lowercase,
             )
             t4_metrics = evaluate_predictions(
                 [normalize_text(t4_pred["text"])], [normalize_text(t4_rows[0]["Egyptian"])]
@@ -2264,6 +2292,7 @@ def fit_streaming(
                 extra_terms=passthrough_terms, preserve_english=False,
                 beam_size=4, no_repeat_ngram_size=18,
                 normalize_franco=normalize_franco,
+                apply_smart_lowercase=apply_smart_lowercase,
             )
             p_eng = predict_text(
                 fr, model, src_vocab, tgt_vocab, "char",
@@ -2272,6 +2301,7 @@ def fit_streaming(
                 extra_terms=passthrough_terms, preserve_english=True,
                 beam_size=4, no_repeat_ngram_size=18,
                 normalize_franco=normalize_franco,
+                apply_smart_lowercase=apply_smart_lowercase,
             )
             extra_out.append({
                 "Franco": fr,

@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 
 from src.evaluate import evaluate_predictions, evaluate_slices
 from src.examples import iter_examples, split_aligned_sentences
-from src.preprocessing import is_valid_length_ratio, normalize_text
+from src.preprocessing import is_valid_length_ratio, normalize_text, smart_lowercase_franco
 from src.spans import (
     SPAN_CHAR,
     augment_franco_for_training,
@@ -60,11 +60,45 @@ def seed_everything(seed=42):
 
 
 _EDGE_PUNCT = "\"'()[]{}<>.,;:!?،؛؟«»…-_"
+_NON_APOSTROPHE_EDGE_PUNCT = "\"()[]{}<>.,;:!?،؛؟«»…-_"
 NUM_WORD_TOKEN = "<num>"
+DIALOGUE_DASH_TOKEN = "-"
 _PURE_NUMERIC_WORD_RE = re.compile(r"^[+#$€£]?\d+(?:[.,:/-]\d+)*%?$")
 # Keep ambiguous pure-digit Arabizi words (e.g. 3 -> ع/٣, 72 -> حق/٧٢) as distinct word embeddings.
 _AMBIGUOUS_DIGIT_WORDS = frozenset({"2", "3", "5", "7", "56", "72", "76"})
 _ELONGATED_CHAR_RE = re.compile(r"([a-z])\1{2,}")
+_HYPHEN_FALLBACK_PREFIXES = (
+    "wel-", "wal-", "bel-", "bal-", "fel-", "fal-", "lel-", "lal-",
+    "el-", "al-", "be-", "le-", "ll-", "il-",
+)
+_VOWEL_CHARS = frozenset("aeiouy")
+_ARABIZI_DIGIT_CHARS = frozenset("2356789")
+_PLAIN_DIGIT_CHARS = frozenset("014")
+NUM_CHAR_META_CLASSES = 1 + 2 * 4 * 7  # 0=PAD, plus 2(case) x 4(word_pos) x 7(char_class) = 57
+
+
+def _strip_word_edge_punct(token):
+    """Strip outer punctuation while preserving standalone '-' and trailing Arabizi apostrophes (e.g. daw', 722')."""
+    if token == DIALOGUE_DASH_TOKEN:
+        return DIALOGUE_DASH_TOKEN
+    core = token.strip(_NON_APOSTROPHE_EDGE_PUNCT)
+    if not core:
+        return ""
+    had_leading_quote = core.startswith("'")
+    if had_leading_quote:
+        core = core.lstrip("'")
+    # Strip trailing ' ONLY when paired with a leading quote ('word') or not preceded by an Arabizi letter/digit.
+    while core.endswith("'"):
+        if had_leading_quote:
+            core = core[:-1]
+            had_leading_quote = False
+        elif len(core) == 1 or not core[-2].isalnum():
+            core = core[:-1]
+        else:
+            break
+    # Re-strip non-apostrophe punctuation exposed after removing outer single quotes (e.g., 'yaaaah!' -> yaaaah).
+    core = core.strip(_NON_APOSTROPHE_EDGE_PUNCT)
+    return core
 
 
 def _is_numeric_word_token(token):
@@ -74,9 +108,27 @@ def _is_numeric_word_token(token):
     return _PURE_NUMERIC_WORD_RE.match(token) is not None
 
 
+def _lookup_deelongated(candidate, word_vocab):
+    """Guarded OOV de-elongation lookup on a lowercase Franco candidate (never alters raw chars)."""
+    if len(set(candidate)) > 1 and _ELONGATED_CHAR_RE.search(candidate):
+        collapsed_2 = _ELONGATED_CHAR_RE.sub(r"\1\1", candidate)
+        word_id = word_vocab.get(collapsed_2)
+        if word_id is not None:
+            return word_id
+        collapsed_1 = _ELONGATED_CHAR_RE.sub(r"\1", candidate)
+        if len(collapsed_1) >= 4:
+            word_id = word_vocab.get(collapsed_1)
+            if word_id is not None:
+                return word_id
+    return None
+
+
 def _lookup_word_id(token, word_vocab):
+    if token == DIALOGUE_DASH_TOKEN:
+        return word_vocab.get(DIALOGUE_DASH_TOKEN, UNK_ID)
+
     num_id = word_vocab.get(NUM_WORD_TOKEN)
-    stripped = token.strip(_EDGE_PUNCT)
+    stripped = _strip_word_edge_punct(token)
     if num_id is not None and (_is_numeric_word_token(token) or (stripped and _is_numeric_word_token(stripped))):
         return num_id
 
@@ -98,32 +150,41 @@ def _lookup_word_id(token, word_vocab):
         if word_id is not None:
             return word_id
 
-    # De-elongate OOV multi-character words with 3+ repeated lowercase letters (char channel stays untouched).
-    # Skip pure single-letter tokens (e.g. www, iii, ppp, ccc, hhh) and short 3->1 collapses (e.g. ieee->ie, 2eddd->2ed).
-    if len(set(candidate)) > 1 and _ELONGATED_CHAR_RE.search(candidate):
-        collapsed_2 = _ELONGATED_CHAR_RE.sub(r"\1\1", candidate)
-        word_id = word_vocab.get(collapsed_2)
-        if word_id is not None:
-            return word_id
-        collapsed_1 = _ELONGATED_CHAR_RE.sub(r"\1", candidate)
-        if len(collapsed_1) >= 4:
-            word_id = word_vocab.get(collapsed_1)
-            if word_id is not None:
-                return word_id
+    # Guarded OOV de-elongation lookup (e.g., bokraaaa -> bokra, keteeeer -> keteer).
+    deelong_id = _lookup_deelongated(candidate, word_vocab)
+    if deelong_id is not None:
+        return deelong_id
+
+    # Hyphen-prefix stem fallback for OOV Egyptian clitic compounds (e.g., bel-markez -> markez, el-watr -> watr).
+    for prefix in _HYPHEN_FALLBACK_PREFIXES:
+        if candidate.startswith(prefix):
+            stem = candidate[len(prefix):]
+            if len(stem) >= 2:
+                stem_id = word_vocab.get(stem)
+                if stem_id is not None:
+                    return stem_id
+                deelong_stem_id = _lookup_deelongated(stem, word_vocab)
+                if deelong_stem_id is not None:
+                    return deelong_stem_id
+            break
+
     return UNK_ID
 
 
 def _extract_word_tokens(text, use_num_token=True):
-    """Yield normalized word tokens for building src_word_vocab without edge punctuation."""
+    """Yield normalized word tokens for building src_word_vocab, keeping standalone '-' and trailing Arabizi '."""
     for raw in text.split():
+        if raw == DIALOGUE_DASH_TOKEN:
+            yield DIALOGUE_DASH_TOKEN
+            continue
         if SPAN_CHAR in raw:
             for piece in raw.split(SPAN_CHAR):
-                cleaned = piece.strip(_EDGE_PUNCT).lower()
+                cleaned = _strip_word_edge_punct(piece).lower()
                 if cleaned:
                     yield NUM_WORD_TOKEN if (use_num_token and _is_numeric_word_token(cleaned)) else cleaned
             yield SPAN_CHAR
         else:
-            cleaned = raw.strip(_EDGE_PUNCT).lower()
+            cleaned = _strip_word_edge_punct(raw).lower()
             if cleaned:
                 yield NUM_WORD_TOKEN if (use_num_token and _is_numeric_word_token(cleaned)) else cleaned
 
@@ -147,6 +208,74 @@ def align_char_word_ids(text, word_vocab, add_eos=True):
     if add_eos:
         word_ids.append(PAD_ID)
     return word_ids
+
+
+def extract_centered_char_ngrams(text):
+    """Return one centered char-3gram per character position (None for whitespace)."""
+    length = len(text)
+    grams = [None] * length
+    for idx, ch in enumerate(text):
+        if ch.isspace():
+            continue
+        left = text[idx - 1] if idx > 0 and not text[idx - 1].isspace() else "^"
+        right = text[idx + 1] if idx + 1 < length and not text[idx + 1].isspace() else "$"
+        grams[idx] = left + ch + right
+    return grams
+
+
+def align_char_ngram_ids(text, ngram_vocab, add_eos=True):
+    """Map each character to its centered char-3gram ID in ngram_vocab (PAD_ID for spaces and <eos>)."""
+    ids = [
+        PAD_ID if gram is None else ngram_vocab.get(gram, UNK_ID)
+        for gram in extract_centered_char_ngrams(text)
+    ]
+    if add_eos:
+        ids.append(PAD_ID)
+    return ids
+
+
+def extract_char_meta_ids(raw_text, add_eos=True):
+    """Extract per-character pre-lowercase case, word-boundary position, and char-class IDs (0=PAD, 1..56).
+
+    Must be called on raw cased Franco BEFORE smart_lowercase_franco so Title-Case proper nouns are preserved.
+    """
+    length = len(raw_text)
+    meta_ids = [PAD_ID] * length
+    for match in re.finditer(r"\S+", raw_text):
+        start, end = match.start(), match.end()
+        wlen = end - start
+        for offset in range(wlen):
+            pos = start + offset
+            ch = raw_text[pos]
+            was_upper = 1 if ("A" <= ch <= "Z") else 0
+            if wlen == 1:
+                wpos = 3  # SINGLE
+            elif offset == 0:
+                wpos = 0  # START
+            elif offset == wlen - 1:
+                wpos = 2  # END
+            else:
+                wpos = 1  # MID
+
+            low = ch.lower()
+            if low in _VOWEL_CHARS:
+                ccls = 0
+            elif "a" <= low <= "z":
+                ccls = 1
+            elif ch in _ARABIZI_DIGIT_CHARS:
+                ccls = 2
+            elif ch in _PLAIN_DIGIT_CHARS:
+                ccls = 3
+            elif ch == "'" and offset > 0 and raw_text[pos - 1].isalnum():
+                ccls = 4
+            elif ch == "-":
+                ccls = 5
+            else:
+                ccls = 6
+            meta_ids[pos] = 1 + (was_upper * 28) + (wpos * 7) + ccls
+    if add_eos:
+        meta_ids.append(PAD_ID)
+    return meta_ids
 
 
 def _is_val_parent(parent_id, val_ratio, seed):
@@ -507,18 +636,30 @@ def prepare_full_splits(
     return report
 
 
-def encode_examples(examples, src_vocab, tgt_vocab, tokenizer_name="char", src_word_vocab=None):
-    """Encode Franco/Egyptian text pairs into token IDs (plus optional per-char parent word IDs)."""
+def encode_examples(examples, src_vocab, tgt_vocab, tokenizer_name="char",
+                    src_word_vocab=None, src_ngram_vocab=None, use_char_meta=False,
+                    apply_smart_lowercase=False):
+    """Encode Franco/Egyptian pairs into token IDs plus optional word, char-3gram, and case/boundary meta IDs."""
     tokenizer = get_tokenizer(tokenizer_name)
     encoded = []
     for row in examples:
-        src_ids = encode_text(row["Franco"], src_vocab, tokenizer, add_bos=False, add_eos=True)
+        raw_fr = row["Franco"]
+        model_fr = smart_lowercase_franco(raw_fr) if apply_smart_lowercase else raw_fr
+        src_ids = encode_text(model_fr, src_vocab, tokenizer, add_bos=False, add_eos=True)
         tgt_ids = encode_text(row["Egyptian"], tgt_vocab, tokenizer, add_bos=True, add_eos=True)
         item = {**row, "src_ids": src_ids, "tgt_ids": tgt_ids}
         if src_word_vocab is not None:
             if tokenizer_name != "char":
                 raise ValueError("src_word_vocab hybrid alignment requires tokenizer_name='char'")
-            item["src_word_ids"] = align_char_word_ids(row["Franco"], src_word_vocab, add_eos=True)
+            item["src_word_ids"] = align_char_word_ids(model_fr, src_word_vocab, add_eos=True)
+        if src_ngram_vocab is not None:
+            if tokenizer_name != "char":
+                raise ValueError("src_ngram_vocab alignment requires tokenizer_name='char'")
+            item["src_ngram_ids"] = align_char_ngram_ids(model_fr, src_ngram_vocab, add_eos=True)
+        if use_char_meta:
+            if tokenizer_name != "char":
+                raise ValueError("use_char_meta alignment requires tokenizer_name='char'")
+            item["src_meta_ids"] = extract_char_meta_ids(raw_fr, add_eos=True)
         encoded.append(item)
     return encoded
 
@@ -539,11 +680,21 @@ class Seq2SeqDataset(Dataset):
             torch.tensor(row["src_word_ids"], dtype=torch.long)
             if "src_word_ids" in row else None
         )
+        ngram_ids = (
+            torch.tensor(row["src_ngram_ids"], dtype=torch.long)
+            if "src_ngram_ids" in row else None
+        )
+        meta_ids = (
+            torch.tensor(row["src_meta_ids"], dtype=torch.long)
+            if "src_meta_ids" in row else None
+        )
         return (
             index,
             torch.tensor(row["src_ids"], dtype=torch.long),
             torch.tensor(row["tgt_ids"], dtype=torch.long),
             word_ids,
+            ngram_ids,
+            meta_ids,
         )
 
 
@@ -582,9 +733,107 @@ class LengthSortedBatchSampler(Sampler):
         return (len(self.lengths) + self.batch_size - 1) // self.batch_size
 
 
+class TokenBudgetBatchSampler(Sampler):
+    """Pack length-sorted sequences dynamically up to max_tokens_per_batch for high GPU throughput and zero OOM."""
+
+    def __init__(self, lengths, max_tokens=32000, max_batch_size=384, shuffle=True, seed=42):
+        self.lengths = list(lengths)
+        self.max_tokens = int(max_tokens)
+        self.max_batch_size = int(max_batch_size)
+        self.shuffle = shuffle
+        self.seed = seed
+        self._iteration = 0
+        self._cached_batches = self._build_batches(seed)
+
+    def _build_batches(self, run_seed):
+        indices = list(range(len(self.lengths)))
+        if self.shuffle:
+            rng = random.Random(run_seed)
+            rng.shuffle(indices)
+            # Sort within large mega-chunks so length packing is tight while preserving cross-epoch randomness.
+            mega = 8192
+            batches = []
+            for start in range(0, len(indices), mega):
+                chunk = indices[start:start + mega]
+                chunk.sort(key=self.lengths.__getitem__)
+                batches.extend(self._pack_sorted(chunk))
+            rng.shuffle(batches)
+            return batches
+        indices.sort(key=self.lengths.__getitem__)
+        return self._pack_sorted(indices)
+
+    def _pack_sorted(self, sorted_indices):
+        batches, cur, max_len = [], [], 0
+        for idx in sorted_indices:
+            seq_len = self.lengths[idx]
+            new_max = seq_len if seq_len > max_len else max_len
+            if cur and (len(cur) >= self.max_batch_size or new_max * (len(cur) + 1) > self.max_tokens):
+                batches.append(cur)
+                cur = [idx]
+                max_len = seq_len
+            else:
+                cur.append(idx)
+                max_len = new_max
+        if cur:
+            batches.append(cur)
+        return batches
+
+    def __iter__(self):
+        if self._iteration == 0:
+            batches = self._cached_batches
+        else:
+            batches = self._build_batches(self.seed + self._iteration)
+        self._iteration += 1
+        yield from batches
+
+    def __len__(self):
+        return len(self._cached_batches)
+
+
+class ModelEMA:
+    """FP32 exponential moving average of model parameters for smoother convergence and lower CER."""
+
+    def __init__(self, model, decay=0.999):
+        self.decay = float(decay)
+        self.shadow = {
+            k: v.detach().clone().float()
+            for k, v in model.state_dict().items()
+            if v.is_floating_point()
+        }
+        self._backup = None
+
+    @torch.no_grad()
+    def update(self, model):
+        d = self.decay
+        for k, v in model.state_dict().items():
+            if k in self.shadow:
+                self.shadow[k].mul_(d).add_(v.detach().float(), alpha=1.0 - d)
+
+    def apply_to(self, model):
+        """Temporarily swap EMA shadow weights into model (restore with restore_to)."""
+        self._backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        merged = dict(self._backup)
+        for k, s in self.shadow.items():
+            if k in merged:
+                merged[k] = s.to(dtype=merged[k].dtype, device=merged[k].device)
+        model.load_state_dict(merged)
+
+    def restore_to(self, model):
+        if self._backup is not None:
+            model.load_state_dict(self._backup)
+            self._backup = None
+
+    def state_dict(self):
+        return {"decay": self.decay, "shadow": self.shadow}
+
+    def load_state_dict(self, state):
+        self.decay = float(state["decay"])
+        self.shadow = {k: v.detach().clone().float() for k, v in state["shadow"].items()}
+
+
 def collate_batch(batch):
-    """Pad variable-length source, target, and optional word-alignment tensors."""
-    indices, sources, targets, word_sources = zip(*batch)
+    """Pad variable-length source, target, and optional word/char-3gram/meta alignment tensors."""
+    indices, sources, targets, word_sources, ngram_sources, meta_sources = zip(*batch)
     source_lengths = torch.tensor([len(seq) for seq in sources], dtype=torch.long)
     source_ids = pad_sequence(sources, batch_first=True, padding_value=PAD_ID)
     target_ids = pad_sequence(targets, batch_first=True, padding_value=PAD_ID)
@@ -592,24 +841,54 @@ def collate_batch(batch):
         pad_sequence(word_sources, batch_first=True, padding_value=PAD_ID)
         if word_sources[0] is not None else None
     )
-    return list(indices), source_ids, source_lengths, target_ids, source_word_ids
+    source_ngram_ids = (
+        pad_sequence(ngram_sources, batch_first=True, padding_value=PAD_ID)
+        if ngram_sources[0] is not None else None
+    )
+    source_meta_ids = (
+        pad_sequence(meta_sources, batch_first=True, padding_value=PAD_ID)
+        if meta_sources[0] is not None else None
+    )
+    return (
+        list(indices),
+        source_ids,
+        source_lengths,
+        target_ids,
+        source_word_ids,
+        source_ngram_ids,
+        source_meta_ids,
+    )
 
 
-def _make_loader(encoded_examples, batch_size, shuffle, seed):
+def _make_loader(encoded_examples, batch_size, shuffle, seed,
+                 max_tokens_per_batch=None, pin_memory=False):
     dataset = Seq2SeqDataset(encoded_examples)
-    sampler = LengthSortedBatchSampler(dataset.lengths, batch_size, shuffle=shuffle, seed=seed)
-    return DataLoader(dataset, batch_sampler=sampler, collate_fn=collate_batch)
+    if max_tokens_per_batch is not None and max_tokens_per_batch > 0:
+        sampler = TokenBudgetBatchSampler(
+            dataset.lengths,
+            max_tokens=max_tokens_per_batch,
+            max_batch_size=max(batch_size, 384),
+            shuffle=shuffle,
+            seed=seed,
+        )
+    else:
+        sampler = LengthSortedBatchSampler(dataset.lengths, batch_size, shuffle=shuffle, seed=seed)
+    return DataLoader(dataset, batch_sampler=sampler, collate_fn=collate_batch, pin_memory=pin_memory)
+
+
+def _extra_feature_kwargs(source_ngram_ids, source_meta_ids):
+    kw = {}
+    if source_ngram_ids is not None:
+        kw["source_ngram_ids"] = source_ngram_ids
+    if source_meta_ids is not None:
+        kw["source_meta_ids"] = source_meta_ids
+    return kw
 
 
 def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
                 teacher_forcing_ratio=1.0, label_smoothing=0.05,
-                scaler=None, track_plain_loss=False):
-    """Run one training epoch with teacher forcing, label smoothing, and gradient clipping.
-
-    Opt-in extras (both off by default): `scaler` (a torch.amp.GradScaler) turns on mixed precision;
-    `track_plain_loss` also reports the cross-entropy without label smoothing, which is on the same
-    scale as `evaluate_loss` and so can be compared with validation loss.
-    """
+                scaler=None, track_plain_loss=False, ema=None):
+    """Run one training epoch with teacher forcing, label smoothing, optional AMP/EMA, and gradient clipping."""
     model.train()
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -617,12 +896,18 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
     total_loss, total_target_tokens, total_tokens = 0.0, 0, 0
     total_plain_loss = 0.0
     use_amp = scaler is not None
+    non_block = device.type == "cuda"
 
-    for _, source_ids, source_lengths, target_ids, source_word_ids in loader:
-        source_ids = source_ids.to(device)
-        target_ids = target_ids.to(device)
+    for _, source_ids, source_lengths, target_ids, source_word_ids, source_ngram_ids, source_meta_ids in loader:
+        source_ids = source_ids.to(device, non_blocking=non_block)
+        target_ids = target_ids.to(device, non_blocking=non_block)
         if source_word_ids is not None:
-            source_word_ids = source_word_ids.to(device)
+            source_word_ids = source_word_ids.to(device, non_blocking=non_block)
+        if source_ngram_ids is not None:
+            source_ngram_ids = source_ngram_ids.to(device, non_blocking=non_block)
+        if source_meta_ids is not None:
+            source_meta_ids = source_meta_ids.to(device, non_blocking=non_block)
+        extra_kw = _extra_feature_kwargs(source_ngram_ids, source_meta_ids)
 
         optimizer.zero_grad(set_to_none=True)
         if use_amp:
@@ -633,6 +918,7 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
                     target_ids[:, :-1],
                     source_word_ids=source_word_ids,
                     teacher_forcing_ratio=teacher_forcing_ratio,
+                    **extra_kw,
                 )
             logits = logits.float()
         else:
@@ -642,6 +928,7 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
                 target_ids[:, :-1],
                 source_word_ids=source_word_ids,
                 teacher_forcing_ratio=teacher_forcing_ratio,
+                **extra_kw,
             )
         expected = target_ids[:, 1:]
         loss = F.cross_entropy(
@@ -664,6 +951,9 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
             torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
             optimizer.step()
 
+        if ema is not None:
+            ema.update(model)
+
         target_count = int(expected.ne(PAD_ID).sum().item())
         total_loss += loss.item() * target_count
         if track_plain_loss:
@@ -674,8 +964,8 @@ def train_epoch(model, loader, optimizer, device, clip_norm=1.0,
             total_plain_loss += plain.item() * target_count
         total_target_tokens += target_count
         total_tokens += target_count + int(source_lengths.sum().item())
-        del source_ids, target_ids, source_word_ids, logits, expected, loss
-        if device.type == "cuda" and torch.cuda.memory_reserved(device) > 3800 * 2**20:
+        del source_ids, target_ids, source_word_ids, source_ngram_ids, source_meta_ids, logits, expected, loss
+        if device.type == "cuda" and torch.cuda.memory_reserved(device) > 7000 * 2**20:
             torch.cuda.empty_cache()
 
     if device.type == "cuda":
@@ -697,11 +987,15 @@ def evaluate_loss(model, loader, device):
     model.eval()
     total_loss, total_target_tokens = 0.0, 0
 
-    for _, source_ids, source_lengths, target_ids, source_word_ids in loader:
+    for _, source_ids, source_lengths, target_ids, source_word_ids, source_ngram_ids, source_meta_ids in loader:
         source_ids = source_ids.to(device)
         target_ids = target_ids.to(device)
         if source_word_ids is not None:
             source_word_ids = source_word_ids.to(device)
+        if source_ngram_ids is not None:
+            source_ngram_ids = source_ngram_ids.to(device)
+        if source_meta_ids is not None:
+            source_meta_ids = source_meta_ids.to(device)
 
         logits = model(
             source_ids,
@@ -709,6 +1003,7 @@ def evaluate_loss(model, loader, device):
             target_ids[:, :-1],
             source_word_ids=source_word_ids,
             teacher_forcing_ratio=1.0,
+            **_extra_feature_kwargs(source_ngram_ids, source_meta_ids),
         )
         expected = target_ids[:, 1:]
         loss = F.cross_entropy(
@@ -735,10 +1030,14 @@ def evaluate_generation(model, encoded_examples, tgt_vocab, tokenizer_name, devi
 
     started = time.perf_counter()
     records_by_idx = {}
-    for indices, source_ids, source_lengths, _, source_word_ids in loader:
+    for indices, source_ids, source_lengths, _, source_word_ids, source_ngram_ids, source_meta_ids in loader:
         source_ids = source_ids.to(device)
         if source_word_ids is not None:
             source_word_ids = source_word_ids.to(device)
+        if source_ngram_ids is not None:
+            source_ngram_ids = source_ngram_ids.to(device)
+        if source_meta_ids is not None:
+            source_meta_ids = source_meta_ids.to(device)
 
         generated, hit_limit = model.generate(
             source_ids,
@@ -748,6 +1047,7 @@ def evaluate_generation(model, encoded_examples, tgt_vocab, tokenizer_name, devi
             beam_size=beam_size,
             length_penalty=length_penalty,
             no_repeat_ngram_size=no_repeat_ngram_size,
+            **_extra_feature_kwargs(source_ngram_ids, source_meta_ids),
         )
         token_lists = generated.cpu().tolist()
         limit_flags = hit_limit.cpu().tolist()
@@ -782,20 +1082,28 @@ def evaluate_generation(model, encoded_examples, tgt_vocab, tokenizer_name, devi
 
 def fit(model, train_examples, val_examples, src_vocab, tgt_vocab, tokenizer_name,
         device, checkpoint_path, epochs=12, batch_size=128, lr=1e-3, seed=42,
-        max_decode_steps=None, label_smoothing=0.05, src_word_vocab=None):
+        max_decode_steps=None, label_smoothing=0.05, src_word_vocab=None,
+        src_ngram_vocab=None, use_char_meta=False, use_amp=False,
+        max_tokens_per_batch=None, ema_decay=0.0):
     """Train a Seq2Seq model (RNN/GRU/LSTM/Transformer) on train_examples, select best checkpoint on val_examples, and restore best weights."""
     if not train_examples or not val_examples or epochs < 1:
         raise ValueError("Need non-empty train/val examples and at least 1 epoch")
 
     seed_everything(seed)
     model.to(device)
-    train_loader = _make_loader(train_examples, batch_size=batch_size, shuffle=True, seed=seed)
-    val_loader = _make_loader(val_examples, batch_size=batch_size, shuffle=False, seed=seed)
+    pin = device.type == "cuda"
+    train_loader = _make_loader(
+        train_examples, batch_size=batch_size, shuffle=True, seed=seed,
+        max_tokens_per_batch=max_tokens_per_batch, pin_memory=pin,
+    )
+    val_loader = _make_loader(val_examples, batch_size=batch_size, shuffle=False, seed=seed, pin_memory=pin)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=2
     )
+    scaler = torch.amp.GradScaler(device.type) if (use_amp and device.type == "cuda") else None
+    ema = ModelEMA(model, decay=ema_decay) if (ema_decay and ema_decay > 0.0) else None
 
     checkpoint_path = Path(checkpoint_path)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -806,8 +1114,11 @@ def fit(model, train_examples, val_examples, src_vocab, tgt_vocab, tokenizer_nam
             torch.cuda.reset_peak_memory_stats(device)
 
         train_stats = train_epoch(
-            model, train_loader, optimizer, device, label_smoothing=label_smoothing
+            model, train_loader, optimizer, device, label_smoothing=label_smoothing,
+            scaler=scaler, ema=ema,
         )
+        if ema is not None:
+            ema.apply_to(model)
         val_loss = evaluate_loss(model, val_loader, device)
         scheduler.step(val_loss)
         metrics, records = evaluate_generation(
@@ -848,7 +1159,13 @@ def fit(model, train_examples, val_examples, src_vocab, tgt_vocab, tokenizer_nam
             }
             if src_word_vocab is not None:
                 payload["src_word_vocab"] = src_word_vocab
+            if src_ngram_vocab is not None:
+                payload["src_ngram_vocab"] = src_ngram_vocab
+            if use_char_meta:
+                payload["use_char_meta"] = True
             torch.save(payload, checkpoint_path)
+        if ema is not None:
+            ema.restore_to(model)
 
     saved = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(saved["state_dict"])
@@ -912,15 +1229,20 @@ def _vocab_from_counter(counts, min_freq=1, max_size=None, seed_tokens=(), token
 
 def build_streaming_vocabs(train_path, char_min_freq=25, word_min_freq=5,
                            word_max_size=80000, use_spans=False, extra_terms=None,
-                           use_num_token=None):
-    """Stream train.jsonl once to build seeded Franco/Egyptian char vocabs and a capped Franco word vocab."""
+                           use_num_token=None, return_ngram_vocab=False,
+                           ngram_min_freq=10, ngram_max_size=12000,
+                           apply_smart_lowercase=False):
+    """Stream train.jsonl once to build seeded Franco/Egyptian char vocabs, Franco word vocab, and optional char-3gram vocab."""
     if use_num_token is None:
         use_num_token = not use_spans
     src_chars, tgt_chars, src_words = Counter(), Counter(), Counter()
+    src_ngrams = Counter() if return_ngram_vocab else None
     with Path(train_path).open("r", encoding="utf-8") as stream:
         for line in stream:
             row = json.loads(line)
             fr, eg = row["Franco"], row["Egyptian"]
+            if apply_smart_lowercase:
+                fr = smart_lowercase_franco(fr)
             if use_spans:
                 if not is_clean_training_pair(fr, eg):
                     continue
@@ -928,6 +1250,8 @@ def build_streaming_vocabs(train_path, char_min_freq=25, word_min_freq=5,
             src_chars.update(fr)
             tgt_chars.update(eg)
             src_words.update(_extract_word_tokens(fr, use_num_token=use_num_token))
+            if src_ngrams is not None:
+                src_ngrams.update(g for g in extract_centered_char_ngrams(fr) if g is not None)
 
     src_vocab = _vocab_from_counter(
         src_chars, min_freq=char_min_freq, seed_tokens=CORE_CHAR_SEEDS, token_filter=is_valid_vocab_char
@@ -935,16 +1259,22 @@ def build_streaming_vocabs(train_path, char_min_freq=25, word_min_freq=5,
     tgt_vocab = _vocab_from_counter(
         tgt_chars, min_freq=char_min_freq, seed_tokens=CORE_CHAR_SEEDS, token_filter=is_valid_vocab_char
     )
-    word_seeds = (NUM_WORD_TOKEN,) if use_num_token else ()
+    word_seeds = (NUM_WORD_TOKEN, DIALOGUE_DASH_TOKEN) if use_num_token else (DIALOGUE_DASH_TOKEN,)
     src_word_vocab = _vocab_from_counter(
         src_words, min_freq=word_min_freq, max_size=word_max_size, seed_tokens=word_seeds
+    )
+    src_ngram_vocab = (
+        _vocab_from_counter(src_ngrams, min_freq=ngram_min_freq, max_size=ngram_max_size)
+        if src_ngrams is not None else None
     )
     if use_spans:
         for vocab in (src_vocab, tgt_vocab, src_word_vocab):
             if SPAN_CHAR not in vocab:
                 vocab[SPAN_CHAR] = len(vocab)
-    del src_chars, tgt_chars, src_words
+    del src_chars, tgt_chars, src_words, src_ngrams
     gc.collect()
+    if return_ngram_vocab:
+        return src_vocab, tgt_vocab, src_word_vocab, src_ngram_vocab
     return src_vocab, tgt_vocab, src_word_vocab
 
 
@@ -980,7 +1310,8 @@ def _sample_jsonl_split(path, sample_size, seed=42):
 
 @torch.inference_mode()
 def evaluate_streaming_split(model, path, src_vocab, tgt_vocab, tokenizer_name, device,
-                             src_word_vocab=None, batch_size=256, chunk_size=4000, max_examples=None):
+                             src_word_vocab=None, src_ngram_vocab=None, use_char_meta=False,
+                             apply_smart_lowercase=False, batch_size=256, chunk_size=4000, max_examples=None):
     """Evaluate generation metrics over a large JSONL file without storing all predictions in RAM."""
     model.eval()
     join_with = "" if tokenizer_name == "char" else " "
@@ -997,15 +1328,24 @@ def evaluate_streaming_split(model, path, src_vocab, tgt_vocab, tokenizer_name, 
             raw_chunk = raw_chunk[:remaining]
 
         enc_chunk = encode_examples(
-            raw_chunk, src_vocab, tgt_vocab, tokenizer_name, src_word_vocab=src_word_vocab
+            raw_chunk, src_vocab, tgt_vocab, tokenizer_name,
+            src_word_vocab=src_word_vocab,
+            src_ngram_vocab=src_ngram_vocab,
+            use_char_meta=use_char_meta,
+            apply_smart_lowercase=apply_smart_lowercase,
         )
         loader = _make_loader(enc_chunk, batch_size=batch_size, shuffle=False, seed=0)
-        for indices, source_ids, source_lengths, _, source_word_ids in loader:
+        for indices, source_ids, source_lengths, _, source_word_ids, source_ngram_ids, source_meta_ids in loader:
             source_ids = source_ids.to(device)
             if source_word_ids is not None:
                 source_word_ids = source_word_ids.to(device)
+            if source_ngram_ids is not None:
+                source_ngram_ids = source_ngram_ids.to(device)
+            if source_meta_ids is not None:
+                source_meta_ids = source_meta_ids.to(device)
             generated, hit_limit = model.generate(
-                source_ids, source_lengths, source_word_ids=source_word_ids
+                source_ids, source_lengths, source_word_ids=source_word_ids,
+                **_extra_feature_kwargs(source_ngram_ids, source_meta_ids),
             )
             for idx, token_ids, capped in zip(indices, generated.cpu().tolist(), hit_limit.cpu().tolist()):
                 ref = enc_chunk[idx]["Egyptian"]
@@ -1062,10 +1402,14 @@ def evaluate_generation_with_spans(model, raw_examples, src_vocab, tgt_vocab, de
     started = time.perf_counter()
     records_by_idx = {}
 
-    for indices, source_ids, source_lengths, _, source_word_ids in loader:
+    for indices, source_ids, source_lengths, _, source_word_ids, source_ngram_ids, source_meta_ids in loader:
         source_ids = source_ids.to(device)
         if source_word_ids is not None:
             source_word_ids = source_word_ids.to(device)
+        if source_ngram_ids is not None:
+            source_ngram_ids = source_ngram_ids.to(device)
+        if source_meta_ids is not None:
+            source_meta_ids = source_meta_ids.to(device)
         generated, hit_limit = model.generate(
             source_ids,
             source_lengths,
@@ -1073,6 +1417,7 @@ def evaluate_generation_with_spans(model, raw_examples, src_vocab, tgt_vocab, de
             beam_size=beam_size,
             length_penalty=length_penalty,
             no_repeat_ngram_size=no_repeat_ngram_size,
+            **_extra_feature_kwargs(source_ngram_ids, source_meta_ids),
         )
         for idx, token_ids, capped in zip(indices, generated.cpu().tolist(), hit_limit.cpu().tolist()):
             row = raw_examples[idx]
@@ -1230,6 +1575,7 @@ def fit_streaming(
     normalize_franco=None,
     skip_test_eval=False,
     model_type="gru",
+    cell_type="gru",
     nhead=4,
     num_decoder_layers=None,
     transformer_word_dim=None,
@@ -1240,6 +1586,18 @@ def fit_streaming(
     dump_predictions=False,
     metrics_path=None,
     run_args=None,
+    use_char_ngrams=False,
+    ngram_min_freq=10,
+    ngram_max_size=12000,
+    ngram_embedding_dim=64,
+    use_char_meta=False,
+    char_meta_dim=16,
+    conv_frontend=False,
+    residual_layers=False,
+    num_attn_heads=1,
+    ema_decay=0.0,
+    max_tokens_per_batch=None,
+    apply_smart_lowercase=None,
 ):
     """Stream full-split training in bounded RAM chunks with periodic validation and resume support.
 
@@ -1271,9 +1629,13 @@ def fit_streaming(
         src_vocab = saved["src_vocab"]
         tgt_vocab = saved["tgt_vocab"]
         src_word_vocab = saved["src_word_vocab"]
+        src_ngram_vocab = saved.get("src_ngram_vocab")
+        use_char_meta = saved.get("use_char_meta", use_char_meta)
         use_spans = saved.get("use_spans", use_spans)
         if normalize_franco is None:
             normalize_franco = saved.get("normalize_franco", not use_spans)
+        if apply_smart_lowercase is None:
+            apply_smart_lowercase = saved.get("apply_smart_lowercase", bool(normalize_franco))
         passthrough_terms = saved.get("passthrough_terms")
         scheduler_type = saved.get("scheduler_type", scheduler_type)
         warmup_chunks = saved.get("warmup_chunks", warmup_chunks)
@@ -1310,9 +1672,13 @@ def fit_streaming(
         src_vocab = saved["src_vocab"]
         tgt_vocab = saved["tgt_vocab"]
         src_word_vocab = saved["src_word_vocab"]
+        src_ngram_vocab = saved.get("src_ngram_vocab")
+        use_char_meta = saved.get("use_char_meta", use_char_meta)
         use_spans = saved.get("use_spans", use_spans)
         if normalize_franco is None:
             normalize_franco = saved.get("normalize_franco", False)
+        if apply_smart_lowercase is None:
+            apply_smart_lowercase = saved.get("apply_smart_lowercase", bool(normalize_franco))
         passthrough_terms = saved.get("passthrough_terms")
         model = model_from_config(saved["config"]).to(device)
         model.load_state_dict(saved["state_dict"])
@@ -1333,6 +1699,8 @@ def fit_streaming(
     else:
         if normalize_franco is None:
             normalize_franco = not use_spans
+        if apply_smart_lowercase is None:
+            apply_smart_lowercase = bool(normalize_franco)
         t0 = time.perf_counter()
         passthrough_terms = mine_passthrough_lexicon(train_path) if use_spans else None
         if passthrough_terms is not None:
@@ -1341,18 +1709,35 @@ def fit_streaming(
                 f"(RSS={_rss_mb():.0f}MB)",
                 log_path,
             )
-        src_vocab, tgt_vocab, src_word_vocab = build_streaming_vocabs(
-            train_path,
-            char_min_freq=char_min_freq,
-            word_min_freq=word_min_freq,
-            word_max_size=word_max_size,
-            use_spans=use_spans,
-            extra_terms=passthrough_terms,
-        )
+        if use_char_ngrams:
+            src_vocab, tgt_vocab, src_word_vocab, src_ngram_vocab = build_streaming_vocabs(
+                train_path,
+                char_min_freq=char_min_freq,
+                word_min_freq=word_min_freq,
+                word_max_size=word_max_size,
+                use_spans=use_spans,
+                extra_terms=passthrough_terms,
+                return_ngram_vocab=True,
+                ngram_min_freq=ngram_min_freq,
+                ngram_max_size=ngram_max_size,
+                apply_smart_lowercase=apply_smart_lowercase,
+            )
+        else:
+            src_ngram_vocab = None
+            src_vocab, tgt_vocab, src_word_vocab = build_streaming_vocabs(
+                train_path,
+                char_min_freq=char_min_freq,
+                word_min_freq=word_min_freq,
+                word_max_size=word_max_size,
+                use_spans=use_spans,
+                extra_terms=passthrough_terms,
+                apply_smart_lowercase=apply_smart_lowercase,
+            )
         _log_line(
             f"Built vocabs in {time.perf_counter()-t0:.1f}s -> "
             f"Franco chars={len(src_vocab)}, Egyptian chars={len(tgt_vocab)}, "
-            f"Franco words={len(src_word_vocab)}, num_token={NUM_WORD_TOKEN in src_word_vocab}, "
+            f"Franco words={len(src_word_vocab)}, char3grams={len(src_ngram_vocab) if src_ngram_vocab else 0}, "
+            f"char_meta={use_char_meta}, num_token={NUM_WORD_TOKEN in src_word_vocab}, "
             f"spans={use_spans}, norm_franco={normalize_franco}, "
             f"passthrough={len(passthrough_terms) if passthrough_terms else 0} (RSS={_rss_mb():.0f}MB)",
             log_path,
@@ -1374,7 +1759,7 @@ def fit_streaming(
             model = Seq2Seq(
                 src_vocab_size=len(src_vocab),
                 tgt_vocab_size=len(tgt_vocab),
-                cell_type="gru",
+                cell_type=cell_type,
                 embedding_dim=embedding_dim,
                 hidden_dim=hidden_dim,
                 num_layers=num_layers,
@@ -1383,6 +1768,13 @@ def fit_streaming(
                 use_one_hot=False,
                 word_vocab_size=len(src_word_vocab),
                 word_embedding_dim=word_embedding_dim,
+                ngram_vocab_size=len(src_ngram_vocab) if src_ngram_vocab is not None else None,
+                ngram_embedding_dim=ngram_embedding_dim,
+                char_meta_vocab_size=NUM_CHAR_META_CLASSES if use_char_meta else None,
+                char_meta_dim=char_meta_dim,
+                conv_frontend=conv_frontend,
+                residual_layers=residual_layers,
+                num_attn_heads=num_attn_heads,
             ).to(device)
         optimizer = _build_streaming_optimizer(model, lr, weight_decay, no_decay_embeddings)
         scheduler = _build_streaming_scheduler(
@@ -1398,6 +1790,9 @@ def fit_streaming(
     scaler = torch.amp.GradScaler(device.type) if use_amp else None
     if scaler is not None and resume and saved.get("scaler_state_dict"):
         scaler.load_state_dict(saved["scaler_state_dict"])
+    ema = ModelEMA(model, decay=ema_decay) if (ema_decay and ema_decay > 0.0) else None
+    if ema is not None and resume and saved.get("ema_state_dict"):
+        ema.load_state_dict(saved["ema_state_dict"])
     # Early stopping only looks at evaluations made by this run (a resumed run keeps its own history).
     early_stop_from = len(history) if (init_from is not None and not resume) else 0
     avg_dir = checkpoint_path.parent / f"{checkpoint_path.stem}_avg"
@@ -1410,10 +1805,17 @@ def fit_streaming(
         extra_latest["no_decay_embeddings"] = True
     if use_amp:
         extra_latest["use_amp"] = True
-    if any((use_amp, no_decay_embeddings, avg_last, early_stop_patience)):
+    if src_ngram_vocab is not None:
+        extra_latest["src_ngram_vocab"] = src_ngram_vocab
+    if use_char_meta:
+        extra_latest["use_char_meta"] = True
+    if apply_smart_lowercase:
+        extra_latest["apply_smart_lowercase"] = True
+    if any((use_amp, no_decay_embeddings, avg_last, early_stop_patience, ema_decay, max_tokens_per_batch)):
         _log_line(
             f"Options: amp={use_amp} | no_decay_embeddings={no_decay_embeddings} | "
-            f"avg_last={avg_last} | early_stop_patience={early_stop_patience}",
+            f"avg_last={avg_last} | early_stop_patience={early_stop_patience} | "
+            f"ema_decay={ema_decay} | max_tokens={max_tokens_per_batch}",
             log_path,
         )
 
@@ -1436,12 +1838,20 @@ def fit_streaming(
             fr_m, eg_m, _ = mask_paired_spans(r["Franco"], r["Egyptian"], extra_terms=passthrough_terms)
             val_paired.append({"ID": r["ID"], "part": r["part"], "Franco": fr_m, "Egyptian": eg_m})
         val_enc_loss = encode_examples(
-            val_paired, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+            val_paired, src_vocab, tgt_vocab, "char",
+            src_word_vocab=src_word_vocab,
+            src_ngram_vocab=src_ngram_vocab,
+            use_char_meta=use_char_meta,
+            apply_smart_lowercase=apply_smart_lowercase,
         )
         del val_paired
     else:
         val_enc_loss = encode_examples(
-            val_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+            val_raw, src_vocab, tgt_vocab, "char",
+            src_word_vocab=src_word_vocab,
+            src_ngram_vocab=src_ngram_vocab,
+            use_char_meta=use_char_meta,
+            apply_smart_lowercase=apply_smart_lowercase,
         )
     val_loader = _make_loader(val_enc_loss, batch_size=batch_size, shuffle=False, seed=seed)
     if not use_spans:
@@ -1476,13 +1886,21 @@ def fit_streaming(
                 del raw_chunk
                 chunk_len = len(prepared)
                 enc_chunk = encode_examples(
-                    prepared, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+                    prepared, src_vocab, tgt_vocab, "char",
+                    src_word_vocab=src_word_vocab,
+                    src_ngram_vocab=src_ngram_vocab,
+                    use_char_meta=use_char_meta,
+                    apply_smart_lowercase=apply_smart_lowercase,
                 )
                 del prepared
             else:
                 chunk_len = len(raw_chunk)
                 enc_chunk = encode_examples(
-                    raw_chunk, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+                    raw_chunk, src_vocab, tgt_vocab, "char",
+                    src_word_vocab=src_word_vocab,
+                    src_ngram_vocab=src_ngram_vocab,
+                    use_char_meta=use_char_meta,
+                    apply_smart_lowercase=apply_smart_lowercase,
                 )
                 del raw_chunk
 
@@ -1490,14 +1908,15 @@ def fit_streaming(
                 item.pop("Franco", None)
                 item.pop("Egyptian", None)
             loader = _make_loader(
-                enc_chunk, batch_size=batch_size, shuffle=True, seed=seed + epoch * 1000 + chunk_num
+                enc_chunk, batch_size=batch_size, shuffle=True, seed=seed + epoch * 1000 + chunk_num,
+                max_tokens_per_batch=max_tokens_per_batch, pin_memory=(device.type == "cuda"),
             )
             chunk_lr = optimizer.param_groups[0]["lr"]
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             train_stats = train_epoch(
                 model, loader, optimizer, device, label_smoothing=label_smoothing,
-                scaler=scaler, track_plain_loss=early_stop_patience > 0,
+                scaler=scaler, track_plain_loss=early_stop_patience > 0, ema=ema,
             )
             peak_vram_mb = (
                 torch.cuda.max_memory_reserved(device) / 2**20 if device.type == "cuda" else 0.0
@@ -1521,6 +1940,8 @@ def fit_streaming(
 
             hit_max = max_chunks is not None and processed_chunks >= max_chunks
             if chunk_num % eval_every_chunks == 0 or chunk_num == total_chunks or hit_max:
+                if ema is not None:
+                    ema.apply_to(model)
                 val_loss = evaluate_loss(model, val_loader, device)
                 if scheduler_type == "plateau":
                     scheduler.step(val_loss)
@@ -1537,6 +1958,9 @@ def fit_streaming(
                         model, val_enc, tgt_vocab, "char", device, batch_size=gen_batch_size
                     )
                     span_str = ""
+                eval_state_dict = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                if ema is not None:
+                    ema.restore_to(model)
                 entry = {
                     "epoch": epoch,
                     "chunk": chunk_num,
@@ -1589,38 +2013,42 @@ def fit_streaming(
                         "seed": seed,
                         **extra_latest,
                         **({"scaler_state_dict": scaler.state_dict()} if scaler is not None else {}),
+                        **({"ema_state_dict": ema.state_dict()} if ema is not None else {}),
                     },
                     latest_path,
                 )
                 if avg_last > 0:
                     # Keep the last `avg_last` evaluation-time weights for averaging at the end of the run.
                     avg_dir.mkdir(parents=True, exist_ok=True)
-                    _atomic_torch_save(model.state_dict(), avg_dir / f"e{epoch:03d}_c{chunk_num:05d}.pt")
+                    _atomic_torch_save(eval_state_dict, avg_dir / f"e{epoch:03d}_c{chunk_num:05d}.pt")
                     for stale in sorted(avg_dir.glob("e*_c*.pt"))[:-avg_last]:
                         stale.unlink()
 
                 if best_val_cer is None or val_metrics["cer"] < best_val_cer:
                     best_val_cer = val_metrics["cer"]
-                    _atomic_torch_save(
-                        {
-                            "config": model.config,
-                            "state_dict": model.state_dict(),
-                            "src_vocab": src_vocab,
-                            "tgt_vocab": tgt_vocab,
-                            "tokenizer_name": "char",
-                            "src_word_vocab": src_word_vocab,
-                            "use_spans": use_spans,
-                            "normalize_franco": normalize_franco,
-                            "passthrough_terms": passthrough_terms,
-                            "epoch": epoch,
-                            "chunk": chunk_num,
-                            "metrics": val_metrics,
-                            "history": history,
-                            "seed": seed,
-                        },
-                        checkpoint_path,
-                    )
+                    best_payload = {
+                        "config": model.config,
+                        "state_dict": eval_state_dict,
+                        "src_vocab": src_vocab,
+                        "tgt_vocab": tgt_vocab,
+                        "tokenizer_name": "char",
+                        "src_word_vocab": src_word_vocab,
+                        "use_spans": use_spans,
+                        "normalize_franco": normalize_franco,
+                        "passthrough_terms": passthrough_terms,
+                        "epoch": epoch,
+                        "chunk": chunk_num,
+                        "metrics": val_metrics,
+                        "history": history,
+                        "seed": seed,
+                    }
+                    if src_ngram_vocab is not None:
+                        best_payload["src_ngram_vocab"] = src_ngram_vocab
+                    if use_char_meta:
+                        best_payload["use_char_meta"] = True
+                    _atomic_torch_save(best_payload, checkpoint_path)
                     _log_line(f"  -> Saved new best checkpoint ({checkpoint_path}) CER={best_val_cer:.4f}", log_path)
+                del eval_state_dict
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
 
@@ -1733,7 +2161,11 @@ def fit_streaming(
 
             val_10k_raw = _sample_jsonl_split(val_path, 10000, seed=seed + 99)
             val_10k_enc = encode_examples(
-                val_10k_raw, src_vocab, tgt_vocab, "char", src_word_vocab=src_word_vocab
+                val_10k_raw, src_vocab, tgt_vocab, "char",
+                src_word_vocab=src_word_vocab,
+                src_ngram_vocab=src_ngram_vocab,
+                use_char_meta=use_char_meta,
+                apply_smart_lowercase=apply_smart_lowercase,
             )
             val_10k_greedy, val_10k_records = evaluate_generation(
                 model, val_10k_enc, tgt_vocab, "char", device,
@@ -1787,7 +2219,8 @@ def fit_streaming(
     ):
         out = predict_text(
             sent, model, src_vocab, tgt_vocab, "char",
-            src_word_vocab=src_word_vocab, use_spans=use_spans,
+            src_word_vocab=src_word_vocab, src_ngram_vocab=src_ngram_vocab,
+            use_char_meta=use_char_meta, use_spans=use_spans,
             extra_terms=passthrough_terms, beam_size=4, no_repeat_ngram_size=18,
             normalize_franco=normalize_franco,
         )
@@ -1802,7 +2235,8 @@ def fit_streaming(
         if t4_rows:
             t4_pred = predict_text(
                 t4_rows[0]["Franco"], model, src_vocab, tgt_vocab, "char",
-                src_word_vocab=src_word_vocab, use_spans=use_spans,
+                src_word_vocab=src_word_vocab, src_ngram_vocab=src_ngram_vocab,
+                use_char_meta=use_char_meta, use_spans=use_spans,
                 extra_terms=passthrough_terms, beam_size=4, no_repeat_ngram_size=18,
                 normalize_franco=normalize_franco,
             )
@@ -1825,14 +2259,16 @@ def fit_streaming(
             seen_inputs.add(fr)
             p_default = predict_text(
                 fr, model, src_vocab, tgt_vocab, "char",
-                src_word_vocab=src_word_vocab, use_spans=use_spans,
+                src_word_vocab=src_word_vocab, src_ngram_vocab=src_ngram_vocab,
+                use_char_meta=use_char_meta, use_spans=use_spans,
                 extra_terms=passthrough_terms, preserve_english=False,
                 beam_size=4, no_repeat_ngram_size=18,
                 normalize_franco=normalize_franco,
             )
             p_eng = predict_text(
                 fr, model, src_vocab, tgt_vocab, "char",
-                src_word_vocab=src_word_vocab, use_spans=use_spans,
+                src_word_vocab=src_word_vocab, src_ngram_vocab=src_ngram_vocab,
+                use_char_meta=use_char_meta, use_spans=use_spans,
                 extra_terms=passthrough_terms, preserve_english=True,
                 beam_size=4, no_repeat_ngram_size=18,
                 normalize_franco=normalize_franco,
@@ -1915,6 +2351,18 @@ def main():
                         help="With --skip-test-eval: save the val 10K predictions and length-bucket metrics")
     parser.add_argument("--metrics-file", type=Path, default=None,
                         help="Where to write the final report (default: the usual name next to the train split)")
+    # V5 feature, architecture, and speed options (all opt-in, default off).
+    parser.add_argument("--cell-type", choices=["gru", "lstm", "rnn"], default="gru")
+    parser.add_argument("--use-char-ngrams", action="store_true", help="Enable centered char-3gram embedding channel")
+    parser.add_argument("--ngram-max-size", type=int, default=12000)
+    parser.add_argument("--ngram-emb-dim", type=int, default=64)
+    parser.add_argument("--use-char-meta", action="store_true", help="Enable pre-lowercase case/boundary/class meta feature")
+    parser.add_argument("--char-meta-dim", type=int, default=16)
+    parser.add_argument("--conv-frontend", action="store_true", help="Enable multi-scale Conv1D (k=3,5) encoder front-end")
+    parser.add_argument("--residual-layers", action="store_true", help="Enable residual skip + LayerNorm across RNN layers")
+    parser.add_argument("--attn-heads", type=int, default=1, help="Number of Luong attention heads (1=classic, 4=multi-head)")
+    parser.add_argument("--ema-decay", type=float, default=0.0, help="EMA weight decay (e.g. 0.999; 0 disables EMA)")
+    parser.add_argument("--max-tokens-per-batch", type=int, default=None, help="Dynamic token-budget batching cap")
     args = parser.parse_args()
 
     if args.prepare_splits:
@@ -1974,6 +2422,17 @@ def main():
             early_stop_patience=args.early_stop_patience,
             dump_predictions=args.dump_predictions,
             metrics_path=args.metrics_file,
+            cell_type=args.cell_type,
+            use_char_ngrams=args.use_char_ngrams,
+            ngram_max_size=args.ngram_max_size,
+            ngram_embedding_dim=args.ngram_emb_dim,
+            use_char_meta=args.use_char_meta,
+            char_meta_dim=args.char_meta_dim,
+            conv_frontend=args.conv_frontend,
+            residual_layers=args.residual_layers,
+            num_attn_heads=args.attn_heads,
+            ema_decay=args.ema_decay,
+            max_tokens_per_batch=args.max_tokens_per_batch,
             # The transformer run's command line was never recorded; log it for transformer runs.
             run_args=vars(args) if args.model == "transformer" else None,
         )

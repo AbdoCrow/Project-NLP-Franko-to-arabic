@@ -277,6 +277,80 @@ class DecodingUnitTests(unittest.TestCase):
                 )
                 self.assertIn("text", pred)
 
+    def test_v5_residual_conv_multihead_bigru_with_ngrams_meta_and_ema_smoke(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_path = root / "train.jsonl"
+            val_path = root / "val.jsonl"
+            best_ckpt = root / "v5_best.pt"
+            latest_ckpt = root / "v5_latest.pt"
+
+            rows = [
+                {
+                    "ID": str(i),
+                    "part": 1,
+                    "Franco": f"- Portsaid w bel-markez {2000 + i} daw' 3'er 50%!",
+                    "Egyptian": f"- بورسعيد وبالمركز {2000 + i} ضوء غير ٥٠٪!",
+                }
+                for i in range(24)
+            ]
+            for path in (train_path, val_path):
+                with path.open("w", encoding="utf-8") as stream:
+                    for row in rows:
+                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            fit_streaming(
+                train_path=train_path,
+                val_path=val_path,
+                test_path=None,
+                shared_test_path=None,
+                checkpoint_path=best_ckpt,
+                latest_path=latest_ckpt,
+                epochs=1,
+                chunk_size=24,
+                eval_every_chunks=1,
+                val_monitor_size=8,
+                batch_size=8,
+                hidden_dim=16,
+                num_layers=2,
+                embedding_dim=8,
+                word_embedding_dim=8,
+                char_min_freq=1,
+                word_min_freq=1,
+                word_max_size=64,
+                use_spans=False,
+                use_char_ngrams=True,
+                ngram_min_freq=1,
+                ngram_max_size=128,
+                ngram_embedding_dim=8,
+                use_char_meta=True,
+                char_meta_dim=8,
+                conv_frontend=True,
+                residual_layers=True,
+                num_attn_heads=4,
+                ema_decay=0.99,
+                max_tokens_per_batch=1024,
+                max_chunks=1,
+                skip_test_eval=True,
+            )
+
+            model, src_v, tgt_v, tok_name, saved = load_model(best_ckpt, "cpu")
+            self.assertIn("src_ngram_vocab", saved)
+            self.assertTrue(saved.get("use_char_meta"))
+            self.assertTrue(saved["config"].get("conv_frontend"))
+            self.assertTrue(saved["config"].get("residual_layers"))
+            self.assertEqual(saved["config"].get("num_attn_heads"), 4)
+            pred = predict_text(
+                "- Portsaid bel-markez 2026!\n\n- Ahlan 50%?",
+                model, src_v, tgt_v, tok_name,
+                src_word_vocab=saved["src_word_vocab"],
+                src_ngram_vocab=saved["src_ngram_vocab"],
+                use_char_meta=saved["use_char_meta"],
+                normalize_franco=saved["normalize_franco"],
+                beam_size=2,
+            )
+            self.assertIn("\n\n", pred["text"])
+
 
 @unittest.skipUnless(
     CHECKPOINT_PATH.exists() and EXTRA_TEST_V2_PATH.exists(),

@@ -14,11 +14,12 @@ from src.preprocessing import (
     normalize_arabic_target,
     normalize_franco_source,
     normalize_text,
+    smart_lowercase_franco,
     strip_emojis,
 )
 from src.spans import SPAN_CHAR, load_keep_terms, mask_source_spans, restore_spans
 from src.tokenization import PAD_ID, decode_ids, encode_text, get_tokenizer, invert_vocab
-from src.train import align_char_word_ids
+from src.train import align_char_ngram_ids, align_char_word_ids, extract_char_meta_ids
 
 
 def _split_long_span(text, sep_pattern, max_chars):
@@ -93,10 +94,13 @@ def load_model(path, device="cpu"):
     return model, saved["src_vocab"], saved["tgt_vocab"], saved["tokenizer_name"], saved
 
 
-def _encode_chunk_tensors(chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab):
+def _encode_chunk_tensors(chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab,
+                          src_ngram_vocab=None, raw_cased_chunks=None, use_char_meta=False):
     sources = []
     word_sources = [] if src_word_vocab is not None else None
-    for chunk in chunks:
+    ngram_sources = [] if src_ngram_vocab is not None else None
+    meta_sources = [] if use_char_meta else None
+    for idx, chunk in enumerate(chunks):
         ids = encode_text(chunk, src_vocab, tokenizer, add_bos=False, add_eos=True)
         sources.append(torch.tensor(ids, dtype=torch.long))
         if word_sources is not None:
@@ -104,13 +108,30 @@ def _encode_chunk_tensors(chunks, src_vocab, tokenizer, tokenizer_name, src_word
                 raise ValueError("src_word_vocab hybrid inference requires tokenizer_name='char'")
             word_ids = align_char_word_ids(chunk, src_word_vocab, add_eos=True)
             word_sources.append(torch.tensor(word_ids, dtype=torch.long))
+        if ngram_sources is not None:
+            if tokenizer_name != "char":
+                raise ValueError("src_ngram_vocab inference requires tokenizer_name='char'")
+            ngram_sources.append(torch.tensor(align_char_ngram_ids(chunk, src_ngram_vocab, add_eos=True), dtype=torch.long))
+        if meta_sources is not None:
+            if tokenizer_name != "char":
+                raise ValueError("use_char_meta inference requires tokenizer_name='char'")
+            raw_ch = raw_cased_chunks[idx] if (raw_cased_chunks is not None and len(raw_cased_chunks[idx]) == len(chunk)) else chunk
+            meta_sources.append(torch.tensor(extract_char_meta_ids(raw_ch, add_eos=True), dtype=torch.long))
     lengths = torch.tensor([len(seq) for seq in sources], dtype=torch.long)
     source_ids = pad_sequence(sources, batch_first=True, padding_value=PAD_ID)
     source_word_ids = (
         pad_sequence(word_sources, batch_first=True, padding_value=PAD_ID)
         if word_sources is not None else None
     )
-    return source_ids, lengths, source_word_ids
+    source_ngram_ids = (
+        pad_sequence(ngram_sources, batch_first=True, padding_value=PAD_ID)
+        if ngram_sources is not None else None
+    )
+    source_meta_ids = (
+        pad_sequence(meta_sources, batch_first=True, padding_value=PAD_ID)
+        if meta_sources is not None else None
+    )
+    return source_ids, lengths, source_word_ids, source_ngram_ids, source_meta_ids
 
 
 def _is_early_eos(masked_chunk, raw_decoded, hit_cap, min_chars=20, min_ratio=0.45):
@@ -160,17 +181,24 @@ def _chunk_failure_rank(hit_cap, early_eos, span_mismatch, raw_len):
 def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer,
                      tokenizer_name, src_word_vocab, max_steps, beam_size,
                      length_penalty, no_repeat_ngram_size, use_spans,
-                     postprocess_q5_q6=True):
+                     postprocess_q5_q6=True, src_ngram_vocab=None,
+                     raw_cased_chunks=None, use_char_meta=False):
     join_with = "" if tokenizer_name == "char" else " "
     itos = invert_vocab(tgt_vocab)
     device = next(model.parameters()).device
 
-    source_ids, lengths, source_word_ids = _encode_chunk_tensors(
-        chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab
+    source_ids, lengths, source_word_ids, source_ngram_ids, source_meta_ids = _encode_chunk_tensors(
+        chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab,
+        src_ngram_vocab=src_ngram_vocab, raw_cased_chunks=raw_cased_chunks, use_char_meta=use_char_meta,
     )
     source_ids = source_ids.to(device)
     if source_word_ids is not None:
         source_word_ids = source_word_ids.to(device)
+    extra_kw = {}
+    if source_ngram_ids is not None:
+        extra_kw["source_ngram_ids"] = source_ngram_ids.to(device)
+    if source_meta_ids is not None:
+        extra_kw["source_meta_ids"] = source_meta_ids.to(device)
 
     generated, capped = model.generate(
         source_ids,
@@ -180,6 +208,7 @@ def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer
         beam_size=beam_size,
         length_penalty=length_penalty,
         no_repeat_ngram_size=no_repeat_ngram_size,
+        **extra_kw,
     )
 
     decoded_chunks = []
@@ -204,12 +233,19 @@ def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer
     ]
     if beam_size > 1 and retry_indices:
         fb_chunks = [chunks[idx] for idx in retry_indices]
-        fb_src, fb_len, fb_word = _encode_chunk_tensors(
-            fb_chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab
+        fb_raw_chunks = [raw_cased_chunks[idx] for idx in retry_indices] if raw_cased_chunks is not None else None
+        fb_src, fb_len, fb_word, fb_ngram, fb_meta = _encode_chunk_tensors(
+            fb_chunks, src_vocab, tokenizer, tokenizer_name, src_word_vocab,
+            src_ngram_vocab=src_ngram_vocab, raw_cased_chunks=fb_raw_chunks, use_char_meta=use_char_meta,
         )
         fb_src = fb_src.to(device)
         if fb_word is not None:
             fb_word = fb_word.to(device)
+        fb_extra = {}
+        if fb_ngram is not None:
+            fb_extra["source_ngram_ids"] = fb_ngram.to(device)
+        if fb_meta is not None:
+            fb_extra["source_meta_ids"] = fb_meta.to(device)
         fb_gen, fb_cap = model.generate(
             fb_src,
             fb_len,
@@ -217,6 +253,7 @@ def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer
             max_steps=max_steps,
             beam_size=1,
             no_repeat_ngram_size=no_repeat_ngram_size,
+            **fb_extra,
         )
         for idx, seq, is_capped in zip(retry_indices, fb_gen.cpu().tolist(), fb_cap.cpu().tolist()):
             fb_cap_flag = bool(is_capped)
@@ -238,17 +275,20 @@ def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer
     return decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags
 
 
-def _prepare_inference_line(line, normalize_franco=False):
+def _prepare_inference_line(line, normalize_franco=False, preserve_raw_case=False):
     cleaned = normalize_text(line)
     if not cleaned:
         return ""
     if normalize_franco:
-        cleaned = normalize_franco_source(strip_emojis(cleaned))
+        cleaned = normalize_franco_source(
+            strip_emojis(cleaned), apply_smart_lowercase=not preserve_raw_case
+        )
     return cleaned
 
 
 def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
-                 src_word_vocab=None, max_steps=None, chunk_chars=180,
+                 src_word_vocab=None, src_ngram_vocab=None, use_char_meta=False,
+                 max_steps=None, chunk_chars=180,
                  use_spans=False, preserve_english=False, preserve_english_words=False,
                  extra_terms=None, beam_size=1, length_penalty=0.8,
                  no_repeat_ngram_size=18, normalize_franco=False, postprocess_q5_q6=True):
@@ -258,7 +298,15 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
     if not any(raw_lines):
         raise ValueError("Enter non-empty Franco text")
 
-    prepared_lines = [_prepare_inference_line(line, normalize_franco=normalize_franco) for line in raw_lines]
+    # Preserve raw casing pre-smart-lowercase when use_char_meta=True (1-to-1 length invariant).
+    raw_cased_lines = [
+        _prepare_inference_line(line, normalize_franco=normalize_franco, preserve_raw_case=True)
+        for line in raw_lines
+    ]
+    prepared_lines = [
+        smart_lowercase_franco(line) if normalize_franco else line
+        for line in raw_cased_lines
+    ]
     if not any(prepared_lines):
         return {
             "text": "",
@@ -268,9 +316,9 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
         }
 
     line_chunk_specs = []
-    for line in prepared_lines:
+    for raw_cased_line, line in zip(raw_cased_lines, prepared_lines):
         if not line:
-            line_chunk_specs.append(([], []))
+            line_chunk_specs.append(([], [], []))
             continue
         if use_spans:
             masked_line, line_spans = mask_source_spans(
@@ -279,21 +327,27 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
                 extra_terms=extra_terms,
                 preserve_english_words=preserve_english_words,
             )
+            masked_raw = masked_line
         else:
             masked_line, line_spans = line, []
+            masked_raw = raw_cased_line
 
         chunks = split_into_chunks(masked_line, max_chars=chunk_chars)
+        raw_chunks = split_into_chunks(masked_raw, max_chars=chunk_chars) if use_char_meta else chunks
+        if len(raw_chunks) != len(chunks):
+            raw_chunks = chunks
         chunk_spans = []
         span_offset = 0
         for chunk in chunks:
             n_spans = chunk.count(SPAN_CHAR) if use_spans else 0
             chunk_spans.append(line_spans[span_offset:span_offset + n_spans])
             span_offset += n_spans
-        line_chunk_specs.append((chunks, chunk_spans))
+        line_chunk_specs.append((chunks, raw_chunks, chunk_spans))
 
     tokenizer = get_tokenizer(tokenizer_name)
-    flat_chunks = [c for chunks, _ in line_chunk_specs for c in chunks]
-    flat_spans = [sp for _, spans_list in line_chunk_specs for sp in spans_list]
+    flat_chunks = [c for chunks, _, _ in line_chunk_specs for c in chunks]
+    flat_raw_chunks = [rc for _, rchunks, _ in line_chunk_specs for rc in rchunks] if use_char_meta else None
+    flat_spans = [sp for _, _, spans_list in line_chunk_specs for sp in spans_list]
     decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags = _generate_chunks(
         flat_chunks,
         flat_spans,
@@ -309,11 +363,14 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
         no_repeat_ngram_size=no_repeat_ngram_size,
         use_spans=use_spans,
         postprocess_q5_q6=postprocess_q5_q6,
+        src_ngram_vocab=src_ngram_vocab,
+        raw_cased_chunks=flat_raw_chunks,
+        use_char_meta=use_char_meta,
     )
 
     lines_out = []
     offset = 0
-    for chunks, _ in line_chunk_specs:
+    for chunks, _, _ in line_chunk_specs:
         count = len(chunks)
         if count:
             joined = " ".join(c for c in decoded_chunks[offset:offset + count] if c)
@@ -331,7 +388,8 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
 
 
 def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
-                  src_word_vocab=None, max_steps=None, batch_size=64, chunk_chars=180,
+                  src_word_vocab=None, src_ngram_vocab=None, use_char_meta=False,
+                  max_steps=None, batch_size=64, chunk_chars=180,
                   use_spans=False, preserve_english=False, preserve_english_words=False,
                   extra_terms=None, beam_size=1, length_penalty=0.8,
                   no_repeat_ngram_size=18, normalize_franco=False, postprocess_q5_q6=True):
@@ -339,8 +397,16 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
     if not texts:
         return []
     prepared_all = None
+    raw_cased_all = None
     if not use_spans:
-        prepared_all = [_prepare_inference_line(t, normalize_franco=normalize_franco) for t in texts]
+        raw_cased_all = [
+            _prepare_inference_line(t, normalize_franco=normalize_franco, preserve_raw_case=True)
+            for t in texts
+        ]
+        prepared_all = [
+            smart_lowercase_franco(t) if normalize_franco else t
+            for t in raw_cased_all
+        ]
     if use_spans or any(
         "\n" in raw or "\r" in raw or r"\n" in raw or not prep or len(prep) > chunk_chars
         for raw, prep in zip(texts, prepared_all)
@@ -348,7 +414,8 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
         return [
             predict_text(
                 t, model, src_vocab, tgt_vocab, tokenizer_name,
-                src_word_vocab=src_word_vocab, max_steps=max_steps, chunk_chars=chunk_chars,
+                src_word_vocab=src_word_vocab, src_ngram_vocab=src_ngram_vocab,
+                use_char_meta=use_char_meta, max_steps=max_steps, chunk_chars=chunk_chars,
                 use_spans=use_spans, preserve_english=preserve_english,
                 preserve_english_words=preserve_english_words, extra_terms=extra_terms,
                 beam_size=beam_size, length_penalty=length_penalty,
@@ -363,6 +430,7 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
     results = []
     for start in range(0, len(prepared_all), batch_size):
         cleaned = prepared_all[start:start + batch_size]
+        raw_slice = raw_cased_all[start:start + batch_size] if use_char_meta else None
         empty_spans = [[] for _ in cleaned]
         decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags = _generate_chunks(
             cleaned,
@@ -379,6 +447,9 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
             no_repeat_ngram_size=no_repeat_ngram_size,
             use_spans=False,
             postprocess_q5_q6=postprocess_q5_q6,
+            src_ngram_vocab=src_ngram_vocab,
+            raw_cased_chunks=raw_slice,
+            use_char_meta=use_char_meta,
         )
         for text, is_capped, early_eos, span_mismatch in zip(
             decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags
@@ -435,6 +506,8 @@ def main():
 
     model, src_vocab, tgt_vocab, tok_name, saved = load_model(args.checkpoint, args.device)
     src_word_vocab = saved.get("src_word_vocab")
+    src_ngram_vocab = saved.get("src_ngram_vocab")
+    use_char_meta = saved.get("use_char_meta", False)
     use_spans = saved.get("use_spans", False)
     normalize_franco = saved.get("normalize_franco", False)
     extra_terms = load_keep_terms(
@@ -446,7 +519,8 @@ def main():
     if args.text is not None:
         result = predict_text(
             args.text, model, src_vocab, tgt_vocab, tok_name,
-            src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
+            src_word_vocab=src_word_vocab, src_ngram_vocab=src_ngram_vocab,
+            use_char_meta=use_char_meta, chunk_chars=args.chunk_chars,
             use_spans=use_spans, preserve_english=args.preserve_english,
             preserve_english_words=args.preserve_english_words,
             extra_terms=extra_terms, beam_size=args.beam_size,
@@ -474,7 +548,8 @@ def main():
             rows = list(csv.DictReader(stream))
         preds = predict_batch(
             [row["Franco"] for row in rows], model, src_vocab, tgt_vocab, tok_name,
-            src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
+            src_word_vocab=src_word_vocab, src_ngram_vocab=src_ngram_vocab,
+            use_char_meta=use_char_meta, chunk_chars=args.chunk_chars,
             use_spans=use_spans, preserve_english=args.preserve_english,
             preserve_english_words=args.preserve_english_words,
             extra_terms=extra_terms, beam_size=args.beam_size,
@@ -522,7 +597,8 @@ def main():
             continue
         result = predict_text(
             line, model, src_vocab, tgt_vocab, tok_name,
-            src_word_vocab=src_word_vocab, chunk_chars=args.chunk_chars,
+            src_word_vocab=src_word_vocab, src_ngram_vocab=src_ngram_vocab,
+            use_char_meta=use_char_meta, chunk_chars=args.chunk_chars,
             use_spans=use_spans, preserve_english=args.preserve_english,
             preserve_english_words=args.preserve_english_words,
             extra_terms=extra_terms, beam_size=args.beam_size,

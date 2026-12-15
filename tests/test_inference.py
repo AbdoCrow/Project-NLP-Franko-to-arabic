@@ -11,7 +11,13 @@ import torch
 from torch import nn
 
 from src.models.rnn import Seq2Seq
-from src.predict import _is_early_eos, load_model, predict_batch, predict_text
+from src.predict import (
+    _is_early_eos,
+    load_model,
+    postprocess_arabic_prediction,
+    predict_batch,
+    predict_text,
+)
 from src.spans import SPAN_CHAR
 from src.tokenization import BOS_ID, EOS_ID, PAD_ID, UNK_ID
 from src.train import NUM_WORD_TOKEN, fit_streaming
@@ -175,6 +181,43 @@ class DecodingUnitTests(unittest.TestCase):
         # Legacy mode (normalize_franco=False) leaves uppercase untouched.
         predict_text("SDTZH", stub, src_vocab, tgt_vocab, normalize_franco=False)
         self.assertEqual(stub.seen_inputs[-1], "SDTZH")
+
+    def test_postprocess_q5_q6_double_spaces_and_newline_preservation(self):
+        # Q5/Q6 post-processing: Arabic-Indic digits, comma-numbers -> ،, decimal dot kept, %->٪, ?->؟, ;->؛, quotes/tashkeel/tatweel kept.
+        raw_out = '  السعر  1,250,000  (50%)?  \n\n  3.75  "مُحَمَّد"  \'مـــرحبا\';  تمام,  '
+        self.assertEqual(
+            postprocess_arabic_prediction(raw_out),
+            'السعر ١،٢٥٠،٠٠٠ (٥٠٪)؟\n\n٣.٧٥ "مُحَمَّد" \'مـــرحبا\'؛ تمام،',
+        )
+
+        # predict_text preserves exact \n and empty lines (Q4/Q9/Q12) and fixes double spaces across chunks.
+        src_vocab = {"<pad>": PAD_ID, "<unk>": UNK_ID, "<bos>": BOS_ID, "<eos>": EOS_ID, SPAN_CHAR: 4}
+        for ch in "abcdefghijklmnopqrstuvwxyz0123456789 .,:?%":
+            src_vocab[ch] = len(src_vocab)
+        tgt_vocab = {"<pad>": PAD_ID, "<unk>": UNK_ID, "<bos>": BOS_ID, "<eos>": EOS_ID, SPAN_CHAR: 4}
+        for ch in "سلام50%  ,?123.4":
+            if ch not in tgt_vocab:
+                tgt_vocab[ch] = len(tgt_vocab)
+
+        seq_line1 = [tgt_vocab[c] for c in "سلام  50%?"] + [EOS_ID]
+        seq_line3 = [tgt_vocab[c] for c in "1,234.5"] + [EOS_ID]
+        stub = _StubSeq2Seq([seq_line1, seq_line3], [seq_line1, seq_line3])
+        res = predict_text("salam 50%?\n\n1,234.5", stub, src_vocab, tgt_vocab, beam_size=1)
+        self.assertEqual(res["text"], "سلام ٥٠٪؟\n\n١،٢٣٤.٥")
+
+        # Protected spans (interactive demo mode) stay untouched by Q5/Q6 while Arabic text is post-processed.
+        span_seq = [tgt_vocab[c] for c in "سلام  "] + [SPAN_CHAR_ID := tgt_vocab[SPAN_CHAR]] + [tgt_vocab[c] for c in " 50%?"] + [EOS_ID]
+        span_stub = _StubSeq2Seq([span_seq], [span_seq])
+        span_res = predict_text(
+            "salam localhost:5173 50%?",
+            span_stub,
+            src_vocab,
+            tgt_vocab,
+            use_spans=True,
+            preserve_english=True,
+            beam_size=1,
+        )
+        self.assertEqual(span_res["text"], "سلام localhost:5173 ٥٠٪؟")
 
     def test_fit_streaming_option_c_smoke_saves_num_token_and_normalize_franco(self):
         with TemporaryDirectory() as tmp:

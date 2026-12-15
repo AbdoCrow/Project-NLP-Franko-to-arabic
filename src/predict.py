@@ -10,7 +10,12 @@ from torch.nn.utils.rnn import pad_sequence
 
 from src.evaluate import evaluate_predictions
 from src.models import model_from_config
-from src.preprocessing import normalize_franco_source, normalize_text, strip_emojis
+from src.preprocessing import (
+    normalize_arabic_target,
+    normalize_franco_source,
+    normalize_text,
+    strip_emojis,
+)
 from src.spans import SPAN_CHAR, load_keep_terms, mask_source_spans, restore_spans
 from src.tokenization import PAD_ID, decode_ids, encode_text, get_tokenizer, invert_vocab
 from src.train import align_char_word_ids
@@ -121,14 +126,28 @@ def _is_early_eos(masked_chunk, raw_decoded, hit_cap, min_chars=20, min_ratio=0.
     return src_len >= min_chars and (dec_len / src_len) < min_ratio
 
 
-def _decode_chunk_output(token_ids, masked_chunk, spans, itos, join_with, use_spans, hit_cap):
+def postprocess_arabic_prediction(text, apply_q5_q6=True):
+    """Apply Q5/Q6 target rules and collapse duplicate spaces while preserving newlines (Q4/Q9)."""
+    if not text:
+        return ""
+    if apply_q5_q6:
+        return normalize_arabic_target(text, preserve_newlines=True)
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(re.sub(r"[ \t]{2,}", " ", line).strip() for line in lines)
+
+
+def _decode_chunk_output(token_ids, masked_chunk, spans, itos, join_with, use_spans, hit_cap,
+                         postprocess_q5_q6=True):
     raw_decoded = decode_ids(token_ids, itos, join_with=join_with)
     early_eos = _is_early_eos(masked_chunk, raw_decoded, hit_cap)
+    # Apply Q5/Q6 rules BEFORE restoring protected spans so interactive English/code spans stay untouched.
+    cleaned_decoded = postprocess_arabic_prediction(raw_decoded, apply_q5_q6=postprocess_q5_q6)
     if use_spans:
-        restored, exact_count = restore_spans(raw_decoded, spans)
+        restored, exact_count = restore_spans(cleaned_decoded, spans)
         span_mismatch = not exact_count
+        restored = postprocess_arabic_prediction(restored, apply_q5_q6=False)
     else:
-        restored, span_mismatch = raw_decoded, False
+        restored, span_mismatch = cleaned_decoded, False
     raw_len = len(raw_decoded.replace(SPAN_CHAR, "").strip())
     return restored, early_eos, span_mismatch, raw_len
 
@@ -140,7 +159,8 @@ def _chunk_failure_rank(hit_cap, early_eos, span_mismatch, raw_len):
 
 def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer,
                      tokenizer_name, src_word_vocab, max_steps, beam_size,
-                     length_penalty, no_repeat_ngram_size, use_spans):
+                     length_penalty, no_repeat_ngram_size, use_spans,
+                     postprocess_q5_q6=True):
     join_with = "" if tokenizer_name == "char" else " "
     itos = invert_vocab(tgt_vocab)
     device = next(model.parameters()).device
@@ -169,7 +189,8 @@ def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer
     raw_lens = []
     for seq, chunk, sp, is_capped in zip(generated.cpu().tolist(), chunks, chunk_spans, hit_flags):
         text, early_eos, span_mismatch, raw_len = _decode_chunk_output(
-            seq, chunk, sp, itos, join_with, use_spans, is_capped
+            seq, chunk, sp, itos, join_with, use_spans, is_capped,
+            postprocess_q5_q6=postprocess_q5_q6,
         )
         decoded_chunks.append(text)
         early_eos_flags.append(early_eos)
@@ -200,7 +221,8 @@ def _generate_chunks(chunks, chunk_spans, model, src_vocab, tgt_vocab, tokenizer
         for idx, seq, is_capped in zip(retry_indices, fb_gen.cpu().tolist(), fb_cap.cpu().tolist()):
             fb_cap_flag = bool(is_capped)
             fb_text, fb_eos, fb_span, fb_raw_len = _decode_chunk_output(
-                seq, chunks[idx], chunk_spans[idx], itos, join_with, use_spans, fb_cap_flag
+                seq, chunks[idx], chunk_spans[idx], itos, join_with, use_spans, fb_cap_flag,
+                postprocess_q5_q6=postprocess_q5_q6,
             )
             orig_rank = _chunk_failure_rank(
                 hit_flags[idx], early_eos_flags[idx], span_mismatch_flags[idx], raw_lens[idx]
@@ -229,11 +251,11 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
                  src_word_vocab=None, max_steps=None, chunk_chars=180,
                  use_spans=False, preserve_english=False, preserve_english_words=False,
                  extra_terms=None, beam_size=1, length_penalty=0.8,
-                 no_repeat_ngram_size=18, normalize_franco=False):
-    """Transliterate a single- or multi-line Franco string using Franco input only."""
-    raw_lines = [normalize_text(line) for line in text.replace(r"\n", "\n").splitlines()]
-    raw_lines = [line for line in raw_lines if line]
-    if not raw_lines:
+                 no_repeat_ngram_size=18, normalize_franco=False, postprocess_q5_q6=True):
+    """Transliterate a single- or multi-line Franco string while preserving exact newline structure (Q4/Q9)."""
+    normalized_breaks = text.replace(r"\n", "\n").replace("\r\n", "\n").replace("\r", "\n")
+    raw_lines = [normalize_text(line) for line in normalized_breaks.split("\n")]
+    if not any(raw_lines):
         raise ValueError("Enter non-empty Franco text")
 
     prepared_lines = [_prepare_inference_line(line, normalize_franco=normalize_franco) for line in raw_lines]
@@ -286,13 +308,18 @@ def predict_text(text, model, src_vocab, tgt_vocab, tokenizer_name="char",
         length_penalty=length_penalty,
         no_repeat_ngram_size=no_repeat_ngram_size,
         use_spans=use_spans,
+        postprocess_q5_q6=postprocess_q5_q6,
     )
 
     lines_out = []
     offset = 0
     for chunks, _ in line_chunk_specs:
         count = len(chunks)
-        lines_out.append(" ".join(decoded_chunks[offset:offset + count]) if count else "")
+        if count:
+            joined = " ".join(c for c in decoded_chunks[offset:offset + count] if c)
+            lines_out.append(re.sub(r"[ \t]{2,}", " ", joined).strip())
+        else:
+            lines_out.append("")
         offset += count
 
     return {
@@ -307,7 +334,7 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
                   src_word_vocab=None, max_steps=None, batch_size=64, chunk_chars=180,
                   use_spans=False, preserve_english=False, preserve_english_words=False,
                   extra_terms=None, beam_size=1, length_penalty=0.8,
-                  no_repeat_ngram_size=18, normalize_franco=False):
+                  no_repeat_ngram_size=18, normalize_franco=False, postprocess_q5_q6=True):
     """Transliterate a list of Franco strings efficiently."""
     if not texts:
         return []
@@ -315,7 +342,7 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
     if not use_spans:
         prepared_all = [_prepare_inference_line(t, normalize_franco=normalize_franco) for t in texts]
     if use_spans or any(
-        "\n" in raw or r"\n" in raw or not prep or len(prep) > chunk_chars
+        "\n" in raw or "\r" in raw or r"\n" in raw or not prep or len(prep) > chunk_chars
         for raw, prep in zip(texts, prepared_all)
     ):
         return [
@@ -327,6 +354,7 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
                 beam_size=beam_size, length_penalty=length_penalty,
                 no_repeat_ngram_size=no_repeat_ngram_size,
                 normalize_franco=normalize_franco,
+                postprocess_q5_q6=postprocess_q5_q6,
             )
             for t in texts
         ]
@@ -350,6 +378,7 @@ def predict_batch(texts, model, src_vocab, tgt_vocab, tokenizer_name="char",
             length_penalty=length_penalty,
             no_repeat_ngram_size=no_repeat_ngram_size,
             use_spans=False,
+            postprocess_q5_q6=postprocess_q5_q6,
         )
         for text, is_capped, early_eos, span_mismatch in zip(
             decoded_chunks, hit_flags, early_eos_flags, span_mismatch_flags

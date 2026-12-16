@@ -12,6 +12,7 @@ import warnings
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src.tokenization import BOS_ID, EOS_ID, PAD_ID, UNK_ID
 
@@ -131,23 +132,67 @@ class TransformerSeq2Seq(nn.Module):
         self.train(was_training)
         return out
 
-    def _decode_step(self, tokens, position, memory, src_pad, cache):
-        """Decode one new target position using cached self-attention inputs.
+    def _precompute_cross_kv(self, memory):
+        """Precompute cross-attention (K, V) tensors for every decoder layer once per generate() call.
 
-        tokens: (R,) ids at `position`. cache: one entry per decoder layer, None at position 0, else the
-        (R, position, D) pre-normed self-attention inputs of all earlier positions. Returns the logits for
-        the next token and the extended cache. Matches `decode()` in eval mode (dropout is skipped), but
-        costs one position per step instead of the whole prefix.
+        Returns a list of (K, V) tuples, each with shape (R, nhead, S, head_dim).
+        """
+        R, S, D = memory.shape
+        H = self.config["nhead"]
+        Dh = D // H
+        cross_kv = []
+        for layer in self.transformer.decoder.layers:
+            mha = layer.multihead_attn
+            w_kv = mha.in_proj_weight[D:]
+            b_kv = mha.in_proj_bias[D:] if mha.in_proj_bias is not None else None
+            kv = F.linear(memory, w_kv, b_kv)
+            k, v = kv.chunk(2, dim=-1)
+            k = k.view(R, S, H, Dh).transpose(1, 2).contiguous()
+            v = v.view(R, S, H, Dh).transpose(1, 2).contiguous()
+            cross_kv.append((k, v))
+        return cross_kv
+
+    def _decode_step(self, tokens, position, cross_kv, cross_mask, cache):
+        """Decode one new target position using true self-attention (K, V) + precomputed cross (K, V) cache.
+
+        tokens: (R,) ids at `position`.
+        cross_kv: list of (K, V) per decoder layer, each (R, H, S, Dh).
+        cross_mask: (R, 1, 1, S) bool mask where True = attend (non-PAD), or None.
+        cache: list of (past_K, past_V) per decoder layer, None at position 0, else (R, H, position, Dh).
         """
         x = self.tgt_emb(tokens).unsqueeze(1) * math.sqrt(self.d_model) + self.pos.pe[:, position:position + 1]
+        R, _, D = x.shape
+        H = self.config["nhead"]
+        Dh = D // H
         new_cache = []
-        for layer, past in zip(self.transformer.decoder.layers, cache):
-            query = layer.norm1(x)
-            keys = query if past is None else torch.cat([past, query], dim=1)
-            new_cache.append(keys)
-            x = x + layer.self_attn(query, keys, keys, need_weights=False)[0]
-            x = x + layer.multihead_attn(
-                layer.norm2(x), memory, memory, key_padding_mask=src_pad, need_weights=False)[0]
+        for layer, (ck, cv), past in zip(self.transformer.decoder.layers, cross_kv, cache):
+            # 1) Self-attention with true (K, V) cache
+            q_in = layer.norm1(x)
+            sa = layer.self_attn
+            qkv = F.linear(q_in, sa.in_proj_weight, sa.in_proj_bias)
+            q, k, v = qkv.chunk(3, dim=-1)
+            q = q.view(R, 1, H, Dh).transpose(1, 2)
+            k = k.view(R, 1, H, Dh).transpose(1, 2)
+            v = v.view(R, 1, H, Dh).transpose(1, 2)
+            if past is not None:
+                k = torch.cat([past[0], k], dim=2)
+                v = torch.cat([past[1], v], dim=2)
+            new_cache.append((k, v))
+            sa_out = F.scaled_dot_product_attention(q, k, v)
+            sa_out = sa_out.transpose(1, 2).contiguous().view(R, 1, D)
+            x = x + sa.out_proj(sa_out)
+
+            # 2) Cross-attention using precomputed (ck, cv)
+            cq_in = layer.norm2(x)
+            ca = layer.multihead_attn
+            w_q = ca.in_proj_weight[:D]
+            b_q = ca.in_proj_bias[:D] if ca.in_proj_bias is not None else None
+            cq = F.linear(cq_in, w_q, b_q).view(R, 1, H, Dh).transpose(1, 2)
+            ca_out = F.scaled_dot_product_attention(cq, ck, cv, attn_mask=cross_mask)
+            ca_out = ca_out.transpose(1, 2).contiguous().view(R, 1, D)
+            x = x + ca.out_proj(ca_out)
+
+            # 3) Feed-forward
             x = x + layer.linear2(layer.activation(layer.linear1(layer.norm3(x))))
         x = self.transformer.decoder.norm(x)
         return self.out(x[:, 0]), new_cache
@@ -174,10 +219,12 @@ class TransformerSeq2Seq(nn.Module):
         B, dev = memory.size(0), memory.device
         token = torch.full((B,), BOS_ID, dtype=torch.long, device=dev)
         done = torch.zeros(B, dtype=torch.bool, device=dev)
+        cross_kv = self._precompute_cross_kv(memory)
+        cross_mask = (~src_pad)[:, None, None, :]
         cache = [None] * len(self.transformer.decoder.layers)
         generated = []
         for position in range(max_steps):
-            logits, cache = self._decode_step(token, position, memory, src_pad, cache)
+            logits, cache = self._decode_step(token, position, cross_kv, cross_mask, cache)
             logits[:, _BLOCKED_IDS] = float("-inf")
             if no_repeat_ngram_size > 1 and generated:
                 self._ban_repeated_ngrams(logits, torch.stack(generated, dim=1), no_repeat_ngram_size)
@@ -199,8 +246,11 @@ class TransformerSeq2Seq(nn.Module):
         vocab = self.out.out_features
         neg_inf = float("-inf")
 
-        memory = memory.repeat_interleave(beam, dim=0)
-        src_pad = src_pad.repeat_interleave(beam, dim=0)
+        cross_kv = [
+            (k.repeat_interleave(beam, dim=0), v.repeat_interleave(beam, dim=0))
+            for k, v in self._precompute_cross_kv(memory)
+        ]
+        cross_mask = (~src_pad.repeat_interleave(beam, dim=0))[:, None, None, :]
         seqs = torch.full((B * beam, 1), BOS_ID, dtype=torch.long, device=dev)
         scores = torch.full((B, beam), neg_inf, device=dev)
         scores[:, 0] = 0.0                                             # every item starts from one live beam
@@ -214,7 +264,7 @@ class TransformerSeq2Seq(nn.Module):
         top_k = min(2 * beam, beam * vocab)
 
         for step in range(1, max_steps + 1):
-            logits, cache = self._decode_step(seqs[:, -1], step - 1, memory, src_pad, cache)
+            logits, cache = self._decode_step(seqs[:, -1], step - 1, cross_kv, cross_mask, cache)
             logp = logits.float().log_softmax(-1)
             logp[:, _BLOCKED_IDS] = neg_inf
             if no_repeat_ngram_size > 1:
@@ -243,7 +293,7 @@ class TransformerSeq2Seq(nn.Module):
             tokens = top_token.gather(1, pick)
             flat = (row_base + parents).view(-1)
             seqs = torch.cat([seqs[flat], tokens.view(-1, 1)], dim=1)
-            cache = [layer_cache[flat] for layer_cache in cache]
+            cache = [(k[flat], v[flat]) for k, v in cache]
 
             has_live = scores[:, 0] > neg_inf
             best_possible = self._length_norm(scores[:, 0], max_steps, length_penalty)

@@ -20,11 +20,18 @@ from src.examples import (
     write_record_examples,
 )
 from src.preprocessing import (
+    _ANY_NUMBER,
+    _STANDALONE_NUMBER,
     clean_dataset_pair,
+    compute_length_ratio_bounds,
+    has_extra_arabic_sentences,
     is_valid_length_ratio,
     normalize_arabic_orthography,
+    normalize_arabic_target,
     normalize_franco_source,
     normalize_text,
+    remove_matched_arabic_from_franco,
+    remove_matched_latin_from_egyptian,
     smart_lowercase_franco,
 )
 from src.spans import SPAN_CHAR
@@ -186,6 +193,135 @@ class NormalizationTests(unittest.TestCase):
             normalize_arabic_orthography(raw, normalize_teh_marbuta=True),
             "احمد وابراهيم وادم علي ال مدرسه دائما",
         )
+
+    def test_q5_q6_q7_q3_q8_target_normalization(self):
+        # Q5/Q6: Arabic-Indic digits, comma-separated numbers -> ،, decimal dot kept, %->٪, ?->؟, ,->،, ;->؛.
+        # Q7: " and ' quotes unchanged. Q3/Q8: tashkeel, tatweel, Alef/Ya/Ta Marbuta preserved.
+        src, tgt, cases, rej = clean_dataset_pair(
+            'el-meeting fe 2026: 1,250,000 w 3.75 w 50%? ah, "tab"; \'ya\' mohammed!',
+            'الميتينج في 2026: 1,250,000 و 3.75 و 50%? اه, "طب"; \'يا\' مُحَمَّد مـــرحبـــا إيه آه ى ة ه!',
+        )
+        self.assertFalse(rej)
+        self.assertEqual(
+            tgt,
+            'الميتينج في ٢٠٢٦: ١،٢٥٠،٠٠٠ و ٣.٧٥ و ٥٠٪؟ اه، "طب"؛ \'يا\' مُحَمَّد مـــرحبـــا إيه آه ى ة ه!',
+        )
+        self.assertIn("ascii_punct_normalized_in_egyptian", cases)
+        # Q1: Transliterated English (meeting -> ميتينج) stays intact.
+        self.assertIn("el-meeting", src)
+        self.assertIn("الميتينج", tgt)
+        # Newline-preserving target normalization collapses double spaces without removing \n or empty lines.
+        self.assertEqual(
+            normalize_arabic_target("  سعره  1,500  (50%)?  \n\n  3.75  جنيه; تمام,  ", preserve_newlines=True),
+            "سعره ١،٥٠٠ (٥٠٪)؟\n\n٣.٧٥ جنيه؛ تمام،",
+        )
+
+    def test_paired_script_removal_rescues_matched_and_rejects_unmatched_or_glued(self):
+        # Standalone Arabic word in Franco matching Arabic target is stripped from both sides.
+        stats = {}
+        src, tgt, cases, rej = clean_dataset_pair(
+            "el talaab دول byeshtaghalo fe اكتوبر 3ala el-mashroo3",
+            "الطلاب دول بيشتغلوا في أكتوبر على المشروع",
+            stats=stats,
+        )
+        self.assertFalse(rej)
+        self.assertEqual(src, "el talaab byeshtaghalo fe 3ala el-mashroo3")
+        self.assertEqual(tgt, "الطلاب بيشتغلوا في على المشروع")
+        self.assertIn("arabic_words_stripped_from_franco", cases)
+        self.assertEqual(stats["arabic_words_removed"], 2)
+
+        # Glued hybrid (felدرس / khلال) and whole-Arabic Franco remain rejected.
+        for bad_fr, bad_eg in [
+            ("felدرس dah mohem", "في الدرس ده مهم"),
+            ("khلال el-shahr dah", "خلال الشهر ده"),
+            ("ده كلام عربي كامل في العمود الغلط", "ده كلام عربي كامل في العمود الغلط"),
+        ]:
+            _, _, _, bad_rej = clean_dataset_pair(bad_fr, bad_eg)
+            self.assertIn("arabic_letters_in_franco", bad_rej)
+
+        # Matched Latin tokens in Arabic (incl. parenthesized, الـ, and glued و) are stripped from both sides.
+        lat_stats = {}
+        src2, tgt2, cases2, rej2 = clean_dataset_pair(
+            "hagmat el7erman (DoS) w el Markdown w Google fe el-madrasa EPISD",
+            "هجمات الحرمان (DoS) والـ Markdown وGoogle في المدرسة EPISD",
+            stats=lat_stats,
+        )
+        self.assertFalse(rej2)
+        self.assertEqual(src2, "hagmat el7erman w fe el-madrasa")
+        self.assertEqual(tgt2, "هجمات الحرمان و في المدرسة")
+        self.assertIn("latin_words_stripped_from_egyptian", cases2)
+        self.assertEqual(lat_stats["latin_words_removed"], 4)
+
+        # Unmatched Latin in Arabic (el link -> افتح URL) remains rejected.
+        _, _, _, rej_unmatched = clean_dataset_pair("el link dah shagal", "افتح URL ده شغال")
+        self.assertIn("latin_letters_in_egyptian", rej_unmatched)
+
+    def test_extra_arabic_sentences_filter_catches_truncation_without_false_positives(self):
+        # Truncated Franco paired with extra Arabic sentences is rejected.
+        trunc_fr = "el-gawdal howa taree2a le3ard el-bayanat fe shakl gawadeel."
+        extra_eg = (
+            "الجدول هو طريقة لعرض البيانات في شكل جداول. "
+            "هو أداة مهمة في صندوق أدوات المحلل لعرض البيانات. "
+            "اتفرج على توثيقنا عشان تشوف كل أنواع التصورات اللي عندنا."
+        )
+        self.assertTrue(has_extra_arabic_sentences(trunc_fr, extra_eg))
+        _, _, _, rej = clean_dataset_pair(trunc_fr, extra_eg)
+        self.assertIn("extra_arabic_sentences", rej)
+
+        # Transliterated initials (J. D. Beasley -> جيه. دي. بيزلي) must NOT false-trigger.
+        clean_fr = "dy el-mazhria elly smaha 3alam el-klassikyat J. D. Beasley el-rasam ban."
+        clean_eg = "دي المزهرية اللي سماها عالم الكلاسيكيات جيه. دي. بيزلي الرسام بان."
+        self.assertFalse(has_extra_arabic_sentences(clean_fr, clean_eg))
+        _, _, _, clean_rej = clean_dataset_pair(clean_fr, clean_eg)
+        self.assertFalse(clean_rej)
+
+    def test_markdown_boilerplate_percentile_bounds_and_sentence_comma_after_digit(self):
+        # Markdown code fences and LLM boilerplate are rejected cleanly.
+        _, _, _, rej_md = clean_dataset_pair("bernameg ```python x = 1```", "برنامج ```python x = 1```")
+        self.assertIn("markdown_code_fence", rej_md)
+        _, _, _, rej_llm = clean_dataset_pair(
+            "ana kmodel l3'awy zky", "الترجمة بالعامية المصرية: أنا كنموذج لغوي ذكي"
+        )
+        self.assertIn("llm_boilerplate_refusal", rej_llm)
+
+        # Percentile bounds helper matches linear-interpolation 0.5th and 99.5th percentiles.
+        ratios = [0.50 + i * 0.005 for i in range(201)]  # 0.500 .. 1.500
+        lo, hi = compute_length_ratio_bounds(ratios, low_pct=0.5, high_pct=99.5)
+        self.assertAlmostEqual(lo, 0.505, places=4)
+        self.assertAlmostEqual(hi, 1.495, places=4)
+
+        # Sentence commas after digits (e.g., '2020, 3amalna' or '1, 2, 3') are NEVER mistaken for thousands separators.
+        self.assertEqual(_STANDALONE_NUMBER.findall("fe 2020, 3amalna 1, 2, 3 w 1,250,000"), ["2020", "1", "2", "3", "1,250,000"])
+        self.assertEqual(_ANY_NUMBER.findall("في ٢٠٢٠، عملنا ١، ٢، ٣ و ١،٢٥٠،٠٠٠"), ["٢٠٢٠", "١", "٢", "٣", "١،٢٥٠،٠٠٠"])
+        src, tgt, _, rej = clean_dataset_pair(
+            "fe 2020, 3ando 25, w akhooh 30 w 1,250,000 w 3.75",
+            "في 2020, عنده 25, وأخوه 30 و 1,250,000 و 3.75",
+        )
+        self.assertFalse(rej)
+        self.assertEqual(tgt, "في ٢٠٢٠، عنده ٢٥، وأخوه ٣٠ و ١،٢٥٠،٠٠٠ و ٣.٧٥")
+
+        # Raw-case Franco preservation keeps exact 1-to-1 length with smart_lowercase_franco.
+        raw_fr = "Portsaid w El-Sisi w Zamalek 100%؟"
+        cased = normalize_franco_source(raw_fr, apply_smart_lowercase=False)
+        lowered = smart_lowercase_franco(cased)
+        self.assertEqual(cased, "Portsaid w El-Sisi w Zamalek 100%?")
+        self.assertEqual(lowered, "portsaid w el-sisi w zamalek 100%?")
+        self.assertEqual(len(cased), len(lowered))
+
+        # Glued Franco prefix before comma-separated thousands (w150,000 <-> و150,000) is accepted.
+        _, tgt_glued, _, rej_glued = clean_dataset_pair(
+            "ben 100,000 w150,000 dolar", "بين 100,000 و150,000 دولار"
+        )
+        self.assertFalse(rej_glued)
+        self.assertEqual(tgt_glued, "بين ١٠٠،٠٠٠ و١٥٠،٠٠٠ دولار")
+
+        # Stripping leading Arabic words from Franco also cleans orphan leading comma/colon on both sides.
+        s_lead, t_lead, _, rej_lead = clean_dataset_pair(
+            "يا جدعان، ana shoft el5abar elnaharda", "يا جدعان، أنا شفت الخبر النهاردة"
+        )
+        self.assertFalse(rej_lead)
+        self.assertEqual(s_lead, "ana shoft el5abar elnaharda")
+        self.assertEqual(t_lead, "أنا شفت الخبر النهاردة")
 
 
 class AlignmentAndDedupTests(unittest.TestCase):
@@ -540,6 +676,109 @@ class DataAndSplitPipelineTests(unittest.TestCase):
             self.assertEqual(report["verification"]["overlaps"]["train_vs_val_franco_texts"], 0)
             self.assertEqual(report["verification"]["overlaps"]["train_vs_test_franco_texts"], 0)
             self.assertEqual(report["verification"]["overlaps"]["val_vs_test_franco_texts"], 0)
+
+    def test_prepare_v5_splits_doc_id_disjoint_packing_dedup_and_newline_dev(self):
+        from src.splits_v5 import prepare_v5_splits
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "mini_v5.csv"
+            split_path = root / "split.json"
+            rows = []
+            assignments = {}
+            for idx in range(1, 81):
+                # Multi-line dialogue with empty line so packing creates inline " - " and dev_docs preserves \n\n!
+                fr = f"- Alo ya Ahmed ra2am {idx}, 3amel eh?\n\n- Ahlan ya Kareem ra2am {idx}, el7amdellah 100%!"
+                eg = f"- ألو يا أحمد رقم {idx}، عامل إيه؟\n\n- أهلاً يا كريم رقم {idx}، الحمد لله 100%!"
+                rows.append((str(idx), fr, eg))
+                assignments[str(idx)] = "dev" if idx <= 20 else "train"
+            # Add duplicate doc of ID 1 + misaligned fallback doc + extreme ratio doc
+            rows.append(("81", rows[0][1].lower(), rows[0][2]))
+            assignments["81"] = "train"
+            rows.append(("82", "line1\nline2\nline3", "سطر١\nسطر٢"))
+            assignments["82"] = "train"
+            self._write_csv(csv_path, rows)
+            split_path.write_text(json.dumps({"assignments": assignments}), encoding="utf-8")
+
+            out_dir = root / "splits_v5"
+            report = prepare_v5_splits(
+                dataset_path=csv_path,
+                split_json_path=split_path,
+                output_dir=out_dir,
+                dev_doc_count=5,
+                val_target_segments=5,
+                pack_max_chars=260,
+                num_shuffle_buckets=4,
+                workers=1,
+            )
+            self.assertEqual(report["stats"]["duplicate_docs_dropped"], 1)
+            self.assertEqual(report["stats"]["fallback_docs_dropped"], 1)
+            self.assertEqual(report["doc_counts"]["dev_docs"], 5)
+            self.assertGreaterEqual(report["segment_counts"]["val"], 5)
+            self.assertGreater(report["segment_counts"]["train"], 40)
+            self.assertGreater(report["segment_counts"]["train_inline_dash_count"], 40)
+            for k, v in report["verification"]["overlaps"].items():
+                self.assertEqual(v, 0, f"Overlap detected in {k}: {v}")
+
+            # Verify whole dev docs preserve exact \n\n blank line and Q6 %->٪, digits->٠-٩
+            dev_docs = [json.loads(line) for line in (out_dir / "dev_docs.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(dev_docs), 5)
+            self.assertIn("\n\n", dev_docs[0]["Franco"])
+            self.assertIn("\n\n", dev_docs[0]["Egyptian"])
+            self.assertIn("١٠٠٪!", dev_docs[0]["Egyptian"])
+            self.assertIn(" - ", dev_docs[0]["Franco_single_line"])
+            # Confusing test.jsonl duplicate alias must not exist in splits_v5.
+            self.assertFalse((out_dir / "test.jsonl").exists())
+            self.assertIn("val_docs_with_rejections", report["doc_counts"])
+            self.assertIn("dev_docs_with_rejections", report["doc_counts"])
+            self.assertIsNotNone(report["length_comparison_chars"]["dev_docs"])
+
+    def test_prepare_v5_splits_unbiased_val_and_dev_drops_rejected_segments(self):
+        from src.splits_v5 import prepare_v5_splits
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "mini_v5_rej.csv"
+            split_path = root / "split.json"
+            rows = []
+            assignments = {}
+            for idx in range(1, 81):
+                if idx % 2 == 0:
+                    # Include a rejected segment (URL) on line 2; clean lines 1 & 3 must be kept on both sides!
+                    fr = f"Alo ya Ahmed ra2am {idx}, 3amel eh?\nhttps://example.com/item/{idx}\nAna tamam ya Kareem ra2am {idx}!"
+                    eg = f"ألو يا أحمد رقم {idx}، عامل إيه؟\nhttps://example.com/item/{idx}\nأنا تمام يا كريم رقم {idx}!"
+                else:
+                    fr = f"Alo ya Ahmed ra2am {idx}, 3amel eh?\nAna tamam ya Kareem ra2am {idx}!"
+                    eg = f"ألو يا أحمد رقم {idx}، عامل إيه؟\nأنا تمام يا كريم رقم {idx}!"
+                rows.append((str(idx), fr, eg))
+                assignments[str(idx)] = "dev" if idx <= 30 else "train"
+            self._write_csv(csv_path, rows)
+            split_path.write_text(json.dumps({"assignments": assignments}), encoding="utf-8")
+
+            out_dir = root / "splits_v5_rej"
+            report = prepare_v5_splits(
+                dataset_path=csv_path,
+                split_json_path=split_path,
+                output_dir=out_dir,
+                dev_doc_count=10,
+                val_target_segments=10,
+                pack_max_chars=260,
+                num_shuffle_buckets=4,
+                workers=1,
+                test_csv_path=None,
+            )
+            # Both dev_docs and val_docs must be drawn uniformly (containing both clean and rejected-segment docs).
+            self.assertGreater(report["doc_counts"]["dev_docs_with_rejections"], 0)
+            self.assertLess(report["doc_counts"]["dev_docs_with_rejections"], report["doc_counts"]["dev_docs"])
+            self.assertGreater(report["doc_counts"]["val_docs_with_rejections"], 0)
+            self.assertLess(report["doc_counts"]["val_docs_with_rejections"], report["doc_counts"]["val_docs"])
+
+            dev_docs = [json.loads(line) for line in (out_dir / "dev_docs.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(dev_docs), 10)
+            for doc in dev_docs:
+                self.assertNotIn("https://example.com", doc["Franco"])
+                self.assertNotIn("https://example.com", doc["Egyptian"])
+                self.assertEqual(len(doc["Franco"].split("\n")), len(doc["Egyptian"].split("\n")))
 
 
 class EvaluationSliceTests(unittest.TestCase):

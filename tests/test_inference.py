@@ -11,7 +11,13 @@ import torch
 from torch import nn
 
 from src.models.rnn import Seq2Seq
-from src.predict import _is_early_eos, load_model, predict_batch, predict_text
+from src.predict import (
+    _is_early_eos,
+    load_model,
+    postprocess_arabic_prediction,
+    predict_batch,
+    predict_text,
+)
 from src.spans import SPAN_CHAR
 from src.tokenization import BOS_ID, EOS_ID, PAD_ID, UNK_ID
 from src.train import NUM_WORD_TOKEN, fit_streaming
@@ -176,6 +182,43 @@ class DecodingUnitTests(unittest.TestCase):
         predict_text("SDTZH", stub, src_vocab, tgt_vocab, normalize_franco=False)
         self.assertEqual(stub.seen_inputs[-1], "SDTZH")
 
+    def test_postprocess_q5_q6_double_spaces_and_newline_preservation(self):
+        # Q5/Q6 post-processing: Arabic-Indic digits, comma-numbers -> ،, decimal dot kept, %->٪, ?->؟, ;->؛, quotes/tashkeel/tatweel kept.
+        raw_out = '  السعر  1,250,000  (50%)?  \n\n  3.75  "مُحَمَّد"  \'مـــرحبا\';  تمام,  '
+        self.assertEqual(
+            postprocess_arabic_prediction(raw_out),
+            'السعر ١،٢٥٠،٠٠٠ (٥٠٪)؟\n\n٣.٧٥ "مُحَمَّد" \'مـــرحبا\'؛ تمام،',
+        )
+
+        # predict_text preserves exact \n and empty lines (Q4/Q9/Q12) and fixes double spaces across chunks.
+        src_vocab = {"<pad>": PAD_ID, "<unk>": UNK_ID, "<bos>": BOS_ID, "<eos>": EOS_ID, SPAN_CHAR: 4}
+        for ch in "abcdefghijklmnopqrstuvwxyz0123456789 .,:?%":
+            src_vocab[ch] = len(src_vocab)
+        tgt_vocab = {"<pad>": PAD_ID, "<unk>": UNK_ID, "<bos>": BOS_ID, "<eos>": EOS_ID, SPAN_CHAR: 4}
+        for ch in "سلام50%  ,?123.4":
+            if ch not in tgt_vocab:
+                tgt_vocab[ch] = len(tgt_vocab)
+
+        seq_line1 = [tgt_vocab[c] for c in "سلام  50%?"] + [EOS_ID]
+        seq_line3 = [tgt_vocab[c] for c in "1,234.5"] + [EOS_ID]
+        stub = _StubSeq2Seq([seq_line1, seq_line3], [seq_line1, seq_line3])
+        res = predict_text("salam 50%?\n\n1,234.5", stub, src_vocab, tgt_vocab, beam_size=1)
+        self.assertEqual(res["text"], "سلام ٥٠٪؟\n\n١،٢٣٤.٥")
+
+        # Protected spans (interactive demo mode) stay untouched by Q5/Q6 while Arabic text is post-processed.
+        span_seq = [tgt_vocab[c] for c in "سلام  "] + [SPAN_CHAR_ID := tgt_vocab[SPAN_CHAR]] + [tgt_vocab[c] for c in " 50%?"] + [EOS_ID]
+        span_stub = _StubSeq2Seq([span_seq], [span_seq])
+        span_res = predict_text(
+            "salam localhost:5173 50%?",
+            span_stub,
+            src_vocab,
+            tgt_vocab,
+            use_spans=True,
+            preserve_english=True,
+            beam_size=1,
+        )
+        self.assertEqual(span_res["text"], "سلام localhost:5173 ٥٠٪؟")
+
     def test_fit_streaming_option_c_smoke_saves_num_token_and_normalize_franco(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -233,6 +276,159 @@ class DecodingUnitTests(unittest.TestCase):
                     beam_size=1,
                 )
                 self.assertIn("text", pred)
+
+    def test_v5_residual_conv_multihead_bigru_with_ngrams_meta_and_ema_smoke(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_path = root / "train.jsonl"
+            val_path = root / "val.jsonl"
+            best_ckpt = root / "v5_best.pt"
+            latest_ckpt = root / "v5_latest.pt"
+
+            rows = [
+                {
+                    "ID": str(i),
+                    "part": 1,
+                    "Franco": f"- Portsaid w bel-markez {2000 + i} daw' 3'er 50%!",
+                    "Egyptian": f"- بورسعيد وبالمركز {2000 + i} ضوء غير ٥٠٪!",
+                }
+                for i in range(24)
+            ]
+            for path in (train_path, val_path):
+                with path.open("w", encoding="utf-8") as stream:
+                    for row in rows:
+                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            fit_streaming(
+                train_path=train_path,
+                val_path=val_path,
+                test_path=None,
+                shared_test_path=None,
+                checkpoint_path=best_ckpt,
+                latest_path=latest_ckpt,
+                epochs=1,
+                chunk_size=24,
+                eval_every_chunks=1,
+                val_monitor_size=8,
+                batch_size=8,
+                hidden_dim=16,
+                num_layers=2,
+                embedding_dim=8,
+                word_embedding_dim=8,
+                char_min_freq=1,
+                word_min_freq=1,
+                word_max_size=64,
+                use_spans=False,
+                use_char_ngrams=True,
+                ngram_min_freq=1,
+                ngram_max_size=128,
+                ngram_embedding_dim=8,
+                use_char_meta=True,
+                char_meta_dim=8,
+                conv_frontend=True,
+                residual_layers=True,
+                num_attn_heads=4,
+                ema_decay=0.99,
+                max_tokens_per_batch=1024,
+                max_chunks=1,
+                skip_test_eval=True,
+            )
+
+            model, src_v, tgt_v, tok_name, saved = load_model(best_ckpt, "cpu")
+            self.assertIn("src_ngram_vocab", saved)
+            self.assertTrue(saved.get("use_char_meta"))
+            self.assertTrue(saved["config"].get("conv_frontend"))
+            self.assertTrue(saved["config"].get("residual_layers"))
+            self.assertEqual(saved["config"].get("num_attn_heads"), 4)
+            pred = predict_text(
+                "- Portsaid bel-markez 2026!\n\n- Ahlan 50%?",
+                model, src_v, tgt_v, tok_name,
+                src_word_vocab=saved["src_word_vocab"],
+                src_ngram_vocab=saved["src_ngram_vocab"],
+                use_char_meta=saved["use_char_meta"],
+                normalize_franco=saved["normalize_franco"],
+                apply_smart_lowercase=saved.get("apply_smart_lowercase", saved["normalize_franco"]),
+                beam_size=2,
+            )
+            self.assertIn("\n\n", pred["text"])
+
+            # Non-skip evaluation path must also work cleanly with v5 ngram + char-meta features!
+            test_path = root / "dev_segments.jsonl"
+            shared_path = root / "shared_test.jsonl"
+            for path in (test_path, shared_path):
+                with path.open("w", encoding="utf-8") as stream:
+                    for row in rows[:6]:
+                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            report = fit_streaming(
+                train_path=train_path,
+                val_path=val_path,
+                test_path=test_path,
+                shared_test_path=shared_path,
+                checkpoint_path=best_ckpt,
+                latest_path=latest_ckpt,
+                epochs=1,
+                chunk_size=24,
+                eval_every_chunks=1,
+                val_monitor_size=8,
+                batch_size=8,
+                hidden_dim=16,
+                num_layers=2,
+                embedding_dim=8,
+                word_embedding_dim=8,
+                char_min_freq=1,
+                word_min_freq=1,
+                word_max_size=64,
+                use_spans=False,
+                use_char_ngrams=True,
+                ngram_min_freq=1,
+                ngram_max_size=128,
+                ngram_embedding_dim=8,
+                use_char_meta=True,
+                char_meta_dim=8,
+                conv_frontend=True,
+                residual_layers=True,
+                num_attn_heads=4,
+                ema_decay=0.999,
+                max_chunks=None,
+                skip_test_eval=False,
+            )
+            self.assertIn("shared_2k_test", report)
+            self.assertIn("full_test", report)
+
+    def test_ema_warmup_and_predict_dash_chunking_parity(self):
+        from src.predict import split_into_chunks
+        from src.train import ModelEMA
+
+        # EMA warmup ramps smoothly from 2/11 toward target decay and persists num_updates.
+        m = nn.Linear(4, 2, bias=False)
+        with torch.no_grad():
+            m.weight.zero_()
+        ema = ModelEMA(m, decay=0.999)
+        with torch.no_grad():
+            m.weight.fill_(1.0)
+        ema.update(m)
+        self.assertEqual(ema.num_updates, 1)
+        self.assertAlmostEqual(ema.effective_decay(), 2.0 / 11.0, places=6)
+        # First update moves ~81.8% toward trained weights instead of 0.1%!
+        self.assertAlmostEqual(float(ema.shadow["weight"].mean().item()), 9.0 / 11.0, places=5)
+        state = ema.state_dict()
+        ema2 = ModelEMA(m, decay=0.5)
+        ema2.load_state_dict(state)
+        self.assertEqual(ema2.num_updates, 1)
+        self.assertAlmostEqual(ema2.decay, 0.999)
+
+        # split_into_chunks splits at inline " - " dialogue boundaries without breaking hyphenated words.
+        dialogue = "- Ana raye7 bel-markez delwa2ty - W ana kaman gay ma3ak bokra - Tamam yalla beena"
+        chunks = split_into_chunks(dialogue, max_chars=40)
+        self.assertEqual(
+            chunks,
+            [
+                "- Ana raye7 bel-markez delwa2ty",
+                "- W ana kaman gay ma3ak bokra",
+                "- Tamam yalla beena",
+            ],
+        )
+        self.assertEqual(" ".join(chunks), dialogue)
 
 
 @unittest.skipUnless(

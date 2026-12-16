@@ -14,7 +14,17 @@ from src.spans import (
     restore_spans,
 )
 from src.tokenization import BOS_ID, CORE_CHAR_SEEDS, EOS_ID, PAD_ID, UNK_ID, is_valid_vocab_char
-from src.train import NUM_WORD_TOKEN, _is_numeric_word_token, align_char_word_ids, build_streaming_vocabs
+from src.train import (
+    DIALOGUE_DASH_TOKEN,
+    NUM_CHAR_META_CLASSES,
+    NUM_WORD_TOKEN,
+    _is_numeric_word_token,
+    align_char_ngram_ids,
+    align_char_word_ids,
+    build_streaming_vocabs,
+    extract_centered_char_ngrams,
+    extract_char_meta_ids,
+)
 
 
 class VocabAndAlignmentTests(unittest.TestCase):
@@ -140,6 +150,41 @@ class VocabAndAlignmentTests(unittest.TestCase):
                 [UNK_ID] * len(protected),
                 f"Must NOT falsely collapse {protected!r}",
             )
+
+    def test_v5_word_channel_fixes_char3grams_and_case_boundary_meta(self):
+        word_vocab = {
+            "<pad>": PAD_ID,
+            "<unk>": UNK_ID,
+            "<bos>": BOS_ID,
+            "<eos>": EOS_ID,
+            NUM_WORD_TOKEN: 4,
+            DIALOGUE_DASH_TOKEN: 5,
+            "daw'": 6,
+            "722'": 7,
+            "markez": 8,
+            "salam": 9,
+        }
+        # 1. Trailing Arabizi apostrophes (daw', 722') stay intact and 722' is NEVER mis-tagged as <num>!
+        self.assertEqual(align_char_word_ids("daw' 722'", word_vocab, add_eos=False), [6, 6, 6, 6, PAD_ID, 7, 7, 7, 7])
+        # 2. Standalone '-' dialogue dash gets its own embedding ID instead of UNK.
+        self.assertEqual(align_char_word_ids("- 'salam'", word_vocab, add_eos=False), [5, PAD_ID, 9, 9, 9, 9, 9, 9, 9])
+        # 3. Hyphen-prefix OOV fallback rescues bel-markez -> markez (and elongated bel-markeeezz -> markez).
+        self.assertEqual(align_char_word_ids("bel-markez", word_vocab, add_eos=False), [8] * 10)
+        # 4. Centered char-3grams make Arabizi digraphs atomic and match text length + 1 with add_eos.
+        grams = extract_centered_char_ngrams("3'er - el")
+        self.assertEqual(grams, ["^3'", "3'e", "'er", "er$", None, "^-$", None, "^el", "el$"])
+        ng_vocab = {"<pad>": PAD_ID, "<unk>": UNK_ID, "<bos>": BOS_ID, "<eos>": EOS_ID, "^3'": 4, "3'e": 5, "^-$": 6}
+        ng_ids = align_char_ngram_ids("3'er -", ng_vocab, add_eos=True)
+        self.assertEqual(ng_ids, [4, 5, UNK_ID, UNK_ID, PAD_ID, 6, PAD_ID])
+        # 5. Pre-lowercase char meta distinguishes Title-Case 'Portsaid' from lowercase 'portsaid' and keeps 1-to-1 length.
+        meta_upper = extract_char_meta_ids("Portsaid 3'er", add_eos=True)
+        meta_lower = extract_char_meta_ids("portsaid 3'er", add_eos=True)
+        self.assertEqual(len(meta_upper), len("Portsaid 3'er") + 1)
+        self.assertNotEqual(meta_upper[0], meta_lower[0])  # P vs p differs on was_upper bit
+        self.assertEqual(meta_upper[1:], meta_lower[1:])
+        self.assertEqual(meta_upper[8], PAD_ID)
+        self.assertEqual(meta_upper[-1], PAD_ID)
+        self.assertTrue(all(0 <= v < NUM_CHAR_META_CLASSES for v in meta_upper))
 
 
 class SpanAndLexiconTests(unittest.TestCase):
